@@ -24,7 +24,6 @@ logger = perf_logger.get_logger('broker_bot', 'app')
 @auto_reg
 class BrokerBot(BaseBot):
     _name = "broker.bot"
-    _inherit = "base.bot"
 
     def __init__(self, bot_id: int, manager=None):
         super().__init__(bot_id, manager)

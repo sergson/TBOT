@@ -46,23 +46,51 @@ def get_collector_tables(collector_bot_id: int) -> list:
         logger.error(f"Error getting collector tables: {e}")
         return []
 
+def _fetch_analyst_payload(analyst_id, bot_manager, loop):
+    """UI prefill: read analyst capability directly.
+
+    This is the form-only exception: a grid bot does not exist yet in
+    add-mode, so there is no ExchangeHandle to use. Runtime exchange is
+    always through setup_exchange/handle.get.
+    """
+    try:
+        analyst_id = int(analyst_id)
+    except (TypeError, ValueError):
+        return None, "invalid analyst id"
+    bot = bot_manager.bots.get(analyst_id)
+    if bot is None:
+        return None, "analyst is not instantiated"
+    caps = bot.get_capabilities() or {}
+    cap = caps.get("grid_parameters")
+    getter = cap.get("getter") if cap else None
+    if getter is None:
+        return None, "analyst has no grid_parameters capability"
+    try:
+        fut = asyncio.run_coroutine_threadsafe(getter(), loop)
+        return fut.result(timeout=2), None
+    except Exception as e:
+        return None, str(e)
+
+
 # ----------------------------------------------------------------------
 # Normalize configuration before saving
 # ----------------------------------------------------------------------
 def prepare_config_for_save(raw_config: dict) -> dict:
     cleaned = raw_config.copy()
+    cleaned.pop('use_analyst_close', None)
 
-    # RadioItems → int 0/1; legacy Checklist → list.
-    if 'use_analyst_close' in cleaned:
-        val = cleaned['use_analyst_close']
-        if isinstance(val, list):
-            cleaned['use_analyst_close'] = 1 if 1 in val else 0
+    # Analyst ID: int or None
+    if 'analyst_bot_id' in cleaned:
+        v = cleaned['analyst_bot_id']
+        if v in (None, '', 'None'):
+            cleaned['analyst_bot_id'] = None
         else:
             try:
-                cleaned['use_analyst_close'] = 1 if int(val or 0) else 0
+                cleaned['analyst_bot_id'] = int(float(v))
             except (TypeError, ValueError):
-                cleaned['use_analyst_close'] = 0
+                cleaned['analyst_bot_id'] = None
 
+    # RadioItems → int 0/1; legacy Checklist → list.
     numeric_fields = ['leverage', 'max_averaging_count', 'smart_averaging_count',
                       'poll_interval_sec', 'execution_timeout_sec', 'execution_reserve_sec']
     numeric_fields.extend(['history_days', 'history_positions_limit'])
@@ -144,13 +172,12 @@ def form_component(current_bot_id=None):
     ]
     analyst_options = [
         {"label": f"{b['name']} (ID {b['id']})", "value": b["id"]}
-        for b in all_bots if b["type"] == "analyst"
+        for b in all_bots if b["type"] == "grid_analyst"
     ] or [{"label": "None", "value": None}]
 
     collector_bot_id = None
     collector_table = None
     analyst_bot_id = None
-    use_analyst_close = 0
     leverage = 10
     averaging_strategy = "sum_prev"
     averaging_threshold_pnl = 75
@@ -173,7 +200,6 @@ def form_component(current_bot_id=None):
             collector_bot_id = cfg.get('collector_bot_id', collector_bot_id)
             collector_table = cfg.get('collector_table', collector_table)
             analyst_bot_id = cfg.get('analyst_bot_id', analyst_bot_id)
-            use_analyst_close = cfg.get('use_analyst_close', use_analyst_close)
             leverage = cfg.get('leverage', leverage)
             averaging_strategy = cfg.get('averaging_strategy', averaging_strategy)
             averaging_threshold_pnl = cfg.get('averaging_threshold_pnl', averaging_threshold_pnl)
@@ -222,18 +248,12 @@ def form_component(current_bot_id=None):
             "Analyst Bot (optional)",
             options=analyst_options,
             value=analyst_bot_id,
-            disabled=editing,
             inline=True,
         ),
-        html.Div([
-            html.Label("Use analyst signal for closing",
-                       style=ui_compact.LABEL_INLINE_STYLE),
-            dcc.RadioItems(
-                id={"type": "grid-field", "field": "use_analyst_close"},
-                options=[{"label": "Yes", "value": 1}, {"label": "No", "value": 0}],
-                value=use_analyst_close,
-            ),
-        ], style=ui_compact.FIELD_ROW_INLINE_STYLE),
+        html.Div(
+            id={"type": "grid-field", "field": "prefill_status"},
+            style=ui_compact.HELP_STYLE,
+        ),
         input_field(
             {"type": "grid-field", "field": "leverage"},
             "Leverage",
@@ -960,9 +980,7 @@ def render_grid_block(bot_id: int, config: dict, relayout_store: dict):
         ("Collector",
          f"{config.get('collector_bot_id')} "
          f"(table: {config.get('collector_table', 'auto')})"),
-        ("Analyst",
-         f"{config.get('analyst_bot_id')} | "
-         f"Use for close: {bool(config.get('use_analyst_close', 0))}"),
+        ("Analyst", str(config.get('analyst_bot_id') or '—')),
         ("Grid",
          f"Leverage {config.get('leverage')} | "
          f"Strategy {config.get('averaging_strategy')} | "
@@ -1321,6 +1339,65 @@ class GridTypeMeta:
             if not collector_id:
                 return []
             return get_collector_tables(collector_id)
+
+        # ------------------ Analyst prefill -----------------
+        _analyst_fields = (
+            'leverage', 'averaging_strategy', 'averaging_threshold_pnl',
+            'max_averaging_count', 'breakeven_pnl', 'close_pnl',
+            'liquidation_pnl',
+        )
+
+        @app.callback(
+            [Output({'type': 'grid-field', 'field': f}, 'value')
+             for f in _analyst_fields]
+            + [Output({'type': 'grid-field', 'field': 'prefill_status'},
+                      'children')],
+            Input({'type': 'grid-field', 'field': 'analyst_bot_id'}, 'value'),
+            prevent_initial_call=True,
+        )
+        def prefill_from_analyst(analyst_id):
+            n = len(_analyst_fields)
+            if not analyst_id:
+                return ([no_update] * n
+                        + ["Analyst not selected"])
+            payload, error = _fetch_analyst_payload(
+                analyst_id, bot_manager, loop)
+            if not payload:
+                return ([no_update] * n
+                        + [f"No analyst data: {error}"])
+            def _pick(payload):
+                pool = []
+                for side_name in ('long', 'short'):
+                    side_data = payload.get(side_name) or {}
+                    try:
+                        target = float(side_data.get('side_target'))
+                    except (TypeError, ValueError):
+                        target = float('-inf')
+                    pool.append((target,
+                                 1 if side_name == 'long' else 0,
+                                 side_name, side_data))
+                allowed = [item for item in pool
+                           if item[3].get('allowed')]
+                pool = allowed or pool
+                if not pool:
+                    return None
+                _target, _prio, side_name, side_data = max(
+                    pool, key=lambda item: (item[0], item[1]))
+                return side_name, side_data
+
+            choice = _pick(payload)
+            if choice is None:
+                return ([no_update] * n
+                        + ["Analyst: no side data"])
+            side_name, side = choice
+            values = [side.get(field) for field in _analyst_fields]
+            target = side.get('side_target')
+            status = (f"Analyst #{analyst_id}: {side_name}, "
+                      f"target={target}, allowed={bool(side.get('allowed'))}")
+            reason = side.get('deny_reason')
+            if reason and not side.get('allowed'):
+                status += f" ({reason}); grid waits for allowed"
+            return values + [status]
 
         # ------------------ Update bot header style -----------------
         @app.callback(

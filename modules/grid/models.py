@@ -28,6 +28,10 @@ FORCE_RESET_TIMEOUT_NS = 30 * 1_000_000_000
 PANIC_SIGNAL_NUMBER = -999_999
 SMART_REVERSE_BASE  = -100
 
+# Analyst capability / retry settings.
+ANALYST_MAPPING = {"grid_parameters": ["grid_parameters", "analyst_parameters"]}
+ANALYST_RETRY_NS = 30 * 1_000_000_000
+
 # Retry limit for zero-fill feedback when signal_number >= 0.
 MAX_SIGNAL_RETRIES = 5
 
@@ -181,7 +185,6 @@ class PriceHistory(Model):
 @auto_reg
 class GridBot(BaseBot):
     _name = "grid.bot"
-    _inherit = "base.bot"
 
     MAX_AVERAGING_HARD_CAP = 500
 
@@ -190,14 +193,25 @@ class GridBot(BaseBot):
         initial = self.config.get('max_averaging_count_initial')
         if initial is None:
             initial = self.config.get('max_averaging_count', 1)
-        if initial is not None and int(initial) > cap:
+        try:
+            initial = int(initial)
+        except (TypeError, ValueError):
+            initial = 1
+        initial = max(1, initial)
+        if initial > cap:
             self.logger.warning(
                 f"max_averaging_count_initial={initial} exceeds cap "
                 f"{cap} — clamped")
             initial = cap
-            self.config['max_averaging_count_initial'] = cap
-        self.config['max_averaging_count'] = (
-            initial if initial is not None else 1)
+        try:
+            increment = int(self.config.get('smart_averaging_increment') or 0)
+        except (TypeError, ValueError):
+            increment = 0
+        increment = max(0, min(increment, cap))
+        self.config['max_averaging_count_initial'] = initial
+        self.config['smart_averaging_increment'] = increment
+        self.config['max_averaging_count'] = min(initial + increment, cap)
+
         smart = self.config.get('smart_averaging_count', 0)
         try:
             smart = int(smart or 0)
@@ -210,6 +224,7 @@ class GridBot(BaseBot):
         elif smart < 0:
             self.config['smart_averaging_count'] = 0
 
+
     def __init__(self, bot_id: int, manager=None):
         super().__init__(bot_id, manager)  # init env
         self.config = get_bot_config(bot_id)
@@ -219,6 +234,9 @@ class GridBot(BaseBot):
         self._resolve_exchange_provider()
         self._collector_handle = None
         self._analyst_handle = None
+        self._analyst_bound_id = None
+        self._analyst_retry_at_ns = 0
+        self._analyst_status = None
 
         self._truncate_max_count()
 
@@ -398,14 +416,6 @@ class GridBot(BaseBot):
                 self.logger.debug(
                     f"Feedback pos={fb_position_id} sig={signal_number}: "
                     f"entry/averaging already real — ignored")
-                return
-            # NEW: smart reverse никогда не должен обрабатываться повторно —
-            # это одноразовый buy/sell, а не partial close с возможными
-            # несколькими market-close attempt'ами.
-            if getattr(record[0], 'signal_smart', False):
-                self.logger.debug(
-                    f"Feedback pos={fb_position_id} sig={signal_number}: "
-                    f"smart reverse already real — ignored")
                 return
             prev_vol = float(record[0].real_position_volume or 0.0)
             plan_vol = float(record[0].signal_vol_rate or 0.0)
@@ -988,7 +998,7 @@ class GridBot(BaseBot):
             'tbot_utc_stamp_ns': self.get_time_ns(),
             'position_id': self._position_id,
             'signal_number': -1,
-            'signal_timestamp': self.get_time_ns(),  # C.1: exact-search ключ
+            'signal_timestamp': self.get_time_ns(),  # C.1: exact-search key
             'signal_direction': 'sell' if direction == 'long' else 'buy',
             'signal_price': liq_price,
             'signal_liquidation': True,
@@ -1293,11 +1303,6 @@ class GridBot(BaseBot):
             ('real_flag', '=', False)
         ], limit=1)
         if not existing_close and pnl >= cfg['breakeven_pnl']:
-            use_analyst = cfg.get('use_analyst_close', 1) and cfg.get('analyst_bot_id')
-            if use_analyst:
-                analyst_signal = await self._get_analyst_signal()
-                if not analyst_signal:
-                    return
             if pnl >= cfg['close_pnl']:
                 total_vol = effective_vol
                 vol_rates_row = level.search([
@@ -2044,15 +2049,23 @@ class GridBot(BaseBot):
             # Mark the smart signal itself as processed to avoid repetition
             smart.write({'signal_smart_reversed': -2})
 
-            # Increase max_averaging_count
-            new_max = self._get_max_averaging_count() + 1
+            # Increase only the smart increment; base N is preserved.
+            increment = int(
+                self.config.get('smart_averaging_increment') or 0) + 1
+            initial = int(
+                self.config.get('max_averaging_count_initial')
+                or self.config.get('max_averaging_count', 1))
+            self.config['smart_averaging_increment'] = increment
+            new_max = min(initial + increment,
+                          self.MAX_AVERAGING_HARD_CAP)
             self.config['max_averaging_count'] = new_max
             update_bot_config(self.bot_id, self.config)
 
             # Recalculate levels
             await self._update_levels()
             self.logger.info(
-                f"Smart execution processed for parent #{parent_number}, max_averaging_count increased to {new_max}")
+                f"Smart execution processed for parent #{parent_number}, "
+                f"max_averaging_count increased to {new_max}")
             return
 
     def _create_smart_reverse(self, original_level, new_signal_number: int, emulate_execution: bool = False):
@@ -2644,6 +2657,12 @@ class GridBot(BaseBot):
                 [{'key': 'current_position_id', 'value': new_id}])
         self._position_id = new_id
         self.config['current_position_id'] = new_id
+        self.config['smart_averaging_increment'] = 0
+        update_bot_config(self.bot_id, {
+            'current_position_id': new_id,
+            'smart_averaging_increment': 0,
+        })
+
 
     async def _ensure_clean_levels_table(self):
         level = self.env['levels.signals']
@@ -2725,17 +2744,247 @@ class GridBot(BaseBot):
                 records.unlink()
 
     async def _get_initial_direction(self):
-        if self._analyst_handle:
-            pass
+        """Direction for a new entry.
+
+        If an analyst is selected: take only allowed sides and pick the one
+        with the larger `side_target`. Before building the levels, apply
+        its parameters. If there is no allowed side — do not create an entry.
+        Without an analyst — the previous behavior based on the last two prices.
+        """
+        if self.config.get('analyst_bot_id'):
+            payload = await self._fetch_analyst_payload()
+            if payload is None:
+                self._analyst_status = 'entry_waiting_data'
+                return None
+            choice = self._choose_analyst_side(payload, allowed_only=True)
+            if choice is None:
+                self._analyst_status = 'entry_no_allowed_side'
+                return None
+            side, side_payload = choice
+            await self._apply_analyst_side(payload, side, side_payload)
+            self._analyst_status = f'entry_{side}'
+            return side
+
         if len(self._price_history) >= 2:
             prev_price = self._price_history[0][1]
             last_price = self._price_history[1][1]
             return "long" if last_price > prev_price else "short"
         return "long"
 
-    @staticmethod
-    async def _get_analyst_signal():
-        return None
+
+    # ------------------------------------------------------------------
+    # Analyst integration (only via ExchangeHandle / capability)
+    # ------------------------------------------------------------------
+    async def _fetch_analyst_payload(self):
+        if not self.config.get('analyst_bot_id'):
+            return None
+        now = self.get_time_ns()
+        if self._analyst_handle is None:
+            if now < self._analyst_retry_at_ns:
+                return None
+            if not await self._ensure_analyst_handle():
+                self._analyst_status = 'error'
+                return None
+        try:
+            payload = await self._analyst_handle.get('grid_parameters')
+        except Exception as e:
+            self.logger.warning(f"analyst get grid_parameters: {e}")
+            self._analyst_handle = None
+            self._analyst_bound_id = None
+            self._analyst_retry_at_ns = now + ANALYST_RETRY_NS
+            self._analyst_status = 'error'
+            return None
+        if not isinstance(payload, dict) or not payload.get(
+                'recalculated_at_ns'):
+            self._analyst_status = 'no_data'
+            return None
+        return payload
+
+    def _choose_analyst_side(self, payload: dict,
+                             allowed_only: bool = True):
+        """Side with the maximum side_target; tie-break — long."""
+        pool = []
+        for side in ('long', 'short'):
+            side_payload = payload.get(side) or {}
+            if allowed_only and not side_payload.get('allowed'):
+                continue
+            try:
+                target = float(side_payload.get('side_target'))
+            except (TypeError, ValueError):
+                target = float('-inf')
+            pool.append((target, 1 if side == 'long' else 0,
+                         side, side_payload))
+        if not pool:
+            return None
+        _target, _prio, side, side_payload = max(
+            pool, key=lambda item: (item[0], item[1]))
+        return side, side_payload
+
+    async def _apply_analyst_side(self, payload: dict, side: str,
+                                  side_payload: dict) -> dict:
+        """Apply values without rebuilding levels (entry may not exist yet)."""
+        patch = self._diff_analyst_params(side_payload)
+        if patch:
+            update_bot_config(self.bot_id, patch)
+            self.config.update(patch)
+            self._truncate_max_count()
+            update_bot_config(self.bot_id, {
+                'max_averaging_count_initial':
+                    self.config.get('max_averaging_count_initial'),
+                'smart_averaging_increment':
+                    self.config.get('smart_averaging_increment'),
+                'max_averaging_count':
+                    self.config.get('max_averaging_count'),
+            })
+        self._save_analyst_applied(payload, side, side_payload)
+        self._analyst_status = 'applied' if patch else 'unchanged'
+        return patch
+
+    def _analyst_applied(self) -> dict:
+        raw = self.config.get('analyst_applied')
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                return json.loads(raw)
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    async def _ensure_analyst_handle(self, force: bool = False) -> bool:
+        """Idempotent. Never raises to caller."""
+        desired = self.config.get('analyst_bot_id')
+        if not desired:
+            if self._analyst_bound_id is not None:
+                self.dynamics.pop(self._analyst_bound_id, None)
+            self._analyst_handle = None
+            self._analyst_bound_id = None
+            return False
+        try:
+            desired_id = int(desired)
+        except (TypeError, ValueError):
+            self.logger.warning(
+                f"analyst_bot_id is invalid: {desired!r}")
+            return False
+        if (not force and self._analyst_handle is not None
+                and self._analyst_bound_id == desired_id):
+            return True
+        if self._analyst_bound_id is not None:
+            self.dynamics.pop(self._analyst_bound_id, None)
+        self._analyst_handle = None
+        self._analyst_bound_id = None
+        try:
+            await self.setup_exchange(desired_id, ANALYST_MAPPING)
+            self._analyst_handle = self.get_exchange(desired_id)
+            self._analyst_bound_id = desired_id
+            self._analyst_retry_at_ns = 0
+            self.logger.info(f"analyst #{desired_id} connected")
+            return self._analyst_handle is not None
+        except Exception as e:
+            self._analyst_retry_at_ns = (
+                self.get_time_ns() + ANALYST_RETRY_NS)
+            self.logger.warning(
+                f"analyst #{desired_id} not available: {e}. "
+                f"Grid continues on current parameters")
+            return False
+
+    def _diff_analyst_params(self, payload: dict) -> dict:
+        patch: dict = {}
+        eps = abs(float(self.config.get('breakeven_pnl') or 0.0))
+        for field in ('averaging_threshold_pnl', 'close_pnl',
+                      'liquidation_pnl'):
+            if field not in payload:
+                continue
+            try:
+                new = float(payload[field])
+                old = float(self.config.get(field) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if ((eps > 0.0 and abs(new - old) >= eps)
+                    or (eps == 0.0 and new != old)):
+                patch[field] = new
+        for field in ('leverage', 'averaging_strategy', 'breakeven_pnl'):
+            if field in payload and payload[field] != self.config.get(field):
+                patch[field] = payload[field]
+        try:
+            new_n = int(payload.get('max_averaging_count'))
+        except (TypeError, ValueError):
+            new_n = None
+        if new_n is not None:
+            old_n = int(self.config.get('max_averaging_count_initial')
+                        or self.config.get('max_averaging_count') or 0)
+            if new_n != old_n:
+                patch['max_averaging_count_initial'] = new_n
+        return patch
+
+    def _save_analyst_applied(self, payload: dict, side: str,
+                              side_payload: dict) -> None:
+        values = {
+            field: side_payload.get(field)
+            for field in ('leverage', 'averaging_strategy',
+                          'averaging_threshold_pnl', 'max_averaging_count',
+                          'close_pnl', 'liquidation_pnl', 'breakeven_pnl')
+        }
+        marker = {
+            'recalculated_at_ns': int(payload.get('recalculated_at_ns') or 0),
+            'applied_at_ns': int(self.get_time_ns()),
+            'generation': payload.get('generation'),
+            'channel_id': payload.get('channel_id'),
+            'side': side,
+            'values': values,
+            'status': 'applied',
+        }
+        self.config['analyst_applied'] = marker
+        update_bot_config(self.bot_id, {'analyst_applied': marker})
+
+    async def _apply_analyst_parameters(self):
+        if not self.config.get('analyst_bot_id'):
+            self._analyst_status = None
+            return
+        payload = await self._fetch_analyst_payload()
+        if payload is None:
+            return
+        try:
+            recalc = int(payload.get('recalculated_at_ns') or 0)
+        except (TypeError, ValueError):
+            self._analyst_status = 'no_data'
+            return
+        applied = self._analyst_applied()
+        if recalc <= int(applied.get('recalculated_at_ns') or 0):
+            self._analyst_status = 'unchanged'
+            return
+
+        unfinished = self.env['levels.signals'].search([
+            ('position_id', '=', self._position_id),
+            ('signal_flag', '=', True),
+            ('real_flag', '=', False),
+        ])
+        if unfinished:
+            self._analyst_status = 'deferred_unfinished_signal'
+            return
+
+        entry = self.env['levels.signals'].search([
+            ('position_id', '=', self._position_id),
+            ('signal_number', '=', 0),
+        ], limit=1)
+        if not entry:
+            self._analyst_status = 'no_orientation'
+            return
+        side = ('long' if entry[0].signal_direction == 'buy'
+                else 'short')
+        side_payload = payload.get(side) or {}
+        if not side_payload.get('allowed'):
+            self._analyst_status = 'not_allowed'
+            return
+
+        patch = await self._apply_analyst_side(payload, side, side_payload)
+        if patch:
+            self._analyst_status = 'applied'
+            await self.on_config_updated()
+        else:
+            self._analyst_status = 'unchanged'
+
+
 
     async def _on_signal_refused(self, signal_number: int):
         """_create_signal failed for 'negative' — this means
@@ -2827,10 +3076,9 @@ class GridBot(BaseBot):
         await self.setup_exchange(collector_id, {"candles": ["candles", "ohlcv"]})
         self._collector_handle = self.get_exchange(collector_id)
 
-        analyst_id = self.config.get("analyst_bot_id")
-        if analyst_id:
-            await self.setup_exchange(analyst_id, {"signal": ["close", "direction"]})
-            self._analyst_handle = self.get_exchange(analyst_id)
+        if self.config.get("analyst_bot_id"):
+            # Connection failure never blocks grid start.
+            await self._ensure_analyst_handle()
 
         await self._update_price_history(limit=2000)
         if self._last_price is None:
@@ -2859,21 +3107,30 @@ class GridBot(BaseBot):
         entry_records = self.env['levels.signals'].search([('signal_number', '=', 0)], limit=1)
         has_entry = bool(entry_records)
 
-        if has_entry:
-            # restore max_averaging_count from bot_settings if present
-            settings_rec = self.env['bot.settings'].search([('key', '=', 'max_averaging_count')], limit=1)
-            if settings_rec:
-                self.config['max_averaging_count'] = int(settings_rec[0].value.strip("'\""))
-            else:
-                if self.config.get('max_averaging_count') is None:
-                    self.config['max_averaging_count'] = self.config.get('max_averaging_count_initial', 1) or 1
-        else:
-            initial = self.config.get('max_averaging_count_initial')
-            if initial is None:
-                initial = self.config.get('max_averaging_count', 1)
-            self.config['max_averaging_count'] = initial if initial is not None else 1
-            self.env['bot.settings'].search([('key', '=', 'max_averaging_count')], limit=1).unlink()
-            self.env['bot.settings'].create([{'key': 'max_averaging_count', 'value': str(self.config['max_averaging_count'])}])
+        # Runtime maximum is always base N + smart increment.
+        initial = self.config.get('max_averaging_count_initial')
+        if initial is None:
+            initial = self.config.get('max_averaging_count', 1)
+        try:
+            initial = int(initial)
+        except (TypeError, ValueError):
+            initial = 1
+        try:
+            increment = int(
+                self.config.get('smart_averaging_increment') or 0)
+        except (TypeError, ValueError):
+            increment = 0
+        initial = max(1, min(initial, self.MAX_AVERAGING_HARD_CAP))
+        increment = max(0, min(increment, self.MAX_AVERAGING_HARD_CAP))
+        self.config['max_averaging_count_initial'] = initial
+        self.config['smart_averaging_increment'] = increment
+        self.config['max_averaging_count'] = min(
+            initial + increment, self.MAX_AVERAGING_HARD_CAP)
+        update_bot_config(self.bot_id, {
+            'max_averaging_count_initial': initial,
+            'smart_averaging_increment': increment,
+            'max_averaging_count': self.config['max_averaging_count'],
+        })
 
         # check if any trades exist
         trade_records = self.env['levels.signals'].search([
@@ -2943,6 +3200,7 @@ class GridBot(BaseBot):
                             continue
 
                 await self._update_price_history(limit=2000)
+                await self._apply_analyst_parameters()
                 await self._check_grid_levels()
                 # If the grid is parked within _check_grid_levels
 				# (due to a pause triggered by a streak), do not complete the current measure.
@@ -2988,7 +3246,16 @@ class GridBot(BaseBot):
     async def on_config_updated(self):
         try:
             self.logger.info("on_config_updated: updating config")
+            previous_analyst = self.config.get('analyst_bot_id')
             new_config = get_bot_config(self.bot_id)
+            if str(previous_analyst) != str(
+                    (new_config or {}).get('analyst_bot_id')):
+                if self._analyst_bound_id is not None:
+                    self.dynamics.pop(self._analyst_bound_id, None)
+                self._analyst_handle = None
+                self._analyst_bound_id = None
+                self._analyst_retry_at_ns = 0
+                self._analyst_status = None
             provider_changed = (
                 new_config.get('exchange_provider')
                 != self.config.get('exchange_provider')

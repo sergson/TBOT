@@ -93,6 +93,18 @@ tbot/
 │   │   ├── __manifest__.py
 │   │   ├── models.py          # GridBot + LevelsSignals / DealsHistory / PriceHistory
 │   │   └── components.py      # UI: form, main & history charts, deals table
+│   ├── grid_analyst/          # Channel-chain analyst (grid_parameters provider)
+│   │   ├── __init__.py
+│   │   ├── __manifest__.py
+│   │   ├── models.py          # channel chain, storage, grid_parameters capability
+│   │   ├── components.py      # UI: form, card, PNL high/low chart, Reset
+│   │   └── lib/
+│   │       ├── types.py       # Candle / Channel / RecalcInput / RecalcResult
+│   │       ├── const.py       # states, statuses, defaults, contract fields
+│   │       ├── pnl.py         # normalization, targets, drawdown, liquidation
+│   │       ├── overlaps.py    # shadow-overlap statistics
+│   │       ├── channels.py    # pure channel-chain state machine
+│   │       └── store.py       # ORM persistence
 │   └── execution/             # Execution bot (signal → order)
 │       ├── __init__.py
 │       ├── __manifest__.py
@@ -112,7 +124,7 @@ tbot/
 
 ## Modules
 
-The framework ships with four reference modules. Their detailed technical manuals are maintained separately (see each module's README), this section is only an overview.
+The framework ships with five reference modules. Their detailed technical manuals are maintained separately (see each module's README), this section is only an overview.
 
 ### Broker (`modules/broker/`)
 
@@ -131,7 +143,9 @@ The exchange-infrastructure bot. Exactly **one** broker per T.B.O.T installation
 
 OHLCV collector. Consumes broker's `get_ohlcv` capability and stores candles in per-symbol dynamic tables (`collector.candle`, `_dynamic = True`) inside its own DB.
 
-- Capabilities: `ohlcv_data` (serves candles with explicit `timestamp_scale='exchange_ns'`), `symbol`.
+- Capabilities: `ohlcv_data` (serves candles with explicit `timestamp_scale='exchange_ns'`), `symbol`, and `market_info` (timeframe, `timeframe_seconds`, `exchange`, `market_type`, `symbol`, `fast_mode`, `fetch_interval_seconds`).
+- The latest stored row may be the current forming candle; consumers must apply their own closed-candle filter. The Collector itself does not discard the current row.
+- `market_info.fetch_interval_seconds` is the Collector's write cadence (slow mode: `max(5, min(timeframe_seconds // 4, 60))`).
 - **Rule G** is enforced structurally: only rows actually returned by `get_ohlcv` are written. No zero rows, no gap-fill, no extrapolation. `ohlcv_data` can legitimately return a sparse series.
 - Historical bootstrap on first run; incremental tail fetches afterwards; pruning to `candles_limit` (with 10% over-trigger).
 - On symbol change the old dynamic table is dropped; the new one is created on the next write.
@@ -149,11 +163,42 @@ Grid-averaging bot. Builds a price grid, emits signals, processes fills, manages
 
 - Modes: **single-bot** (`execution_timeout_sec=0` — grid emulates fills locally) and **two-bot** (grid sends signals to an Execution bot and waits for feedback).
 - Per-position `position_id`, levels in `levels.signals`, closed positions in `deals.history`, price ticks in `price.history`.
-- Emits signal types `0` (entry), `1..N` (averaging), `-1` (liquidation), `-2` (close), `-3` (panic — handled by execution).
+- Emits signal types `0` (entry), `1..N` (averaging), `-1` (liquidation), `-2` (close), `-999999` (panic — handled by execution).
 - Capabilities for execution: `signal`, `record_execution`, `get_position_id`, `timeout`, `execution_reserve_sec`, `request_close_position`, `constants` (panic number, close-market fraction, etc.).
 - Sanity checks on history transfer, `skipped_position_ids` for manual review, `close_dust_fraction` for precision-remainder handling.
 - **Consumes `ohlcv_data` as sparse** — Rule G applies. Missing candles in the historical window are treated as "no data", not as zero-price ticks.
+- **Optional `grid_analyst` integration** — when an analyst is selected, the form prefills the seven contract fields; on the first entry grid considers only `allowed` sides and chooses the one with the larger `side_target` (tie: `long`). Runtime data is read only through `ExchangeHandle`; denied sides are never applied. `max_averaging_count` is written to `max_averaging_count_initial`. Closing is independent of the analyst.
 - UI: live grid chart + history chart + deals table with Prev/Next navigation, "Close Position" and "Force Reset" buttons.
+
+### Grid Analyst (`modules/grid_analyst/`)
+
+Channel-chain analyst. Builds a chain of trading channels in normalized PNL
+coordinates from closed Collector candles and publishes per-side parameter sets
+for Grid through the `grid_parameters` capability.
+
+- Data is obtained from the Collector through `ExchangeHandle` mappings
+  `candles` / `ohlcv` and `market_info` / `market_context`; there is no direct
+  cross-bot DB access.
+- Only closed candles drive channel geometry, breakouts, acceptance and
+  validity. A timeframe change in the Collector is detected through
+  `market_info` and triggers a full chain reinitialization.
+- Each channel carries `W`, `β`, `A`, `D`, `Q`, `p_ref`, generation, state and
+  validity. Breakout channels are anchored to `c0`; `c1` is a closed
+  confirmation candle and defines the slope. Confirmation search has no fixed
+  candle limit.
+- Build width is limited to `3 × W_base` and to
+  `t(c0) + 3 × (t(c1) − t(c0))`. Building candidates expand only on the
+  unanchored side. A building breakout is detected on any side; the store keeps
+  only one latest building revision. Stale/validity rebuilds use the size cap
+  `3 × W_old`.
+- Side payload contains `allowed`, `deny_reason`, `side_target` and the seven
+  contract fields. Values are present even when `allowed=false` for form
+  prefill; Grid checks `allowed` itself.
+- The analyst does not manage positions, does not close positions and does not
+  override Grid's close logic.
+- UI: form, active/building card, PNL high/low chart, and `Reset` (clears
+  channels, parameters and price history).
+- Tables: `analyst_channels`, `analyst_parameters`, `analyst_prices`.
 
 ### Execution (`modules/execution/`)
 
@@ -162,7 +207,7 @@ Trade-execution bot. Receives signals from a Grid bot, executes through the Brok
 - **`SignalManager`** orchestrates each signal across phases: `phase1` (place at signal price), `phase2` (cancel-and-replace on price moves with cancel-confirm invariant), `phase3` (grace) — deadline derived from grid-supplied `source_timeout`.
 - **`OrderManager`** is a thin proxy to broker capabilities only — no own ccxt client, no own queue.
 - **`OrderUpdateQueue`**-consumer: execution polls `get_order_updates(owner_bot_id, since_id)` and routes by `clientOrderId`.
-- **Breaker / PAUSED**: `auth`, `funds`, `invalid_order`, `network` counters → pause with cooldown and probe-based unpause. `-3` (panic) always executes.
+- **Breaker / PAUSED**: `auth`, `funds`, `invalid_order`, `network` counters → pause with cooldown and probe-based unpause. `-999999` (panic) always executes.
 - **Recovery & reconciler**: `open`/`partial`/`not_sent` recovered on start; orphaned rows reconciled on a 5 s loop; feedback retried with 24 h cutoff.
 - **Precision-dust handling**: `close_dust_fraction` (in grid constants) vs `close_market_fraction` — small remainders collapsed by grid, medium remainders market-closed by execution, large remainders force-completed so grid can advance.
 - Uses `get_latest_price` (price feed) for the trading anchor; **does not** consume `get_trades` (raw stream is not its concern).
@@ -177,14 +222,15 @@ Trade-execution bot. Receives signals from a Grid bot, executes through the Brok
 | broker | `[]` (infrastructure — no consumer dependency) |
 | collector | `["broker"]` |
 | grid | `["collector"]` |
+| grid_analyst | `["collector"]` (optional provider for grid) |
 | execution | `["grid"]` (also uses broker at runtime) |
 
 The manifests are advisory; the effective runtime dependency graph is:
 
 ```
 broker  ←─ collector  ←─ grid  ←─ execution
-   ↑                                    │
-   └────────────────────────────────────┘
+   ↑                         ↑
+   └─────────────────────────┴── grid_analyst (optional)
                 (execution ↔ broker)
 ```
 
@@ -284,7 +330,7 @@ The dual-clock contract is important for anyone writing a raw-trade consumer:
 | Field        | Type       | Description                                       |
 |--------------|------------|---------------------------------------------------|
 | `id`         | INTEGER PK | Unique bot identifier                             |
-| `type`       | TEXT       | Bot type (`broker`, `collector`, `grid`, `execution`) |
+| `type`       | TEXT       | Bot type (`broker`, `collector`, `grid`, `grid_analyst`, `execution`) |
 | `name`       | TEXT       | Display name                                      |
 | `status`     | TEXT       | `'running'` / `'stopped'` / `'paused'`            |
 | `position`   | INTEGER    | Sorting order in the UI                           |
@@ -305,6 +351,7 @@ Per-bot configuration is not stored in a separate table; it lives as JSON key-va
 - Additional tables created by each bot's own logic:
   - collector — per-symbol candles (`collector.candle`, dynamic tables);
   - grid — `levels_signals`, `deals_history`, `price_history`;
+  - grid_analyst — `analyst_channels`, `analyst_parameters`, `analyst_prices`;
   - execution — `execution_orders`, `execution_prices`, `execution_stats`;
   - broker — `broker_keys` (created on demand).
 
@@ -379,7 +426,7 @@ Path to the DB is in the config under `data_db_path`.
 
 5. **Done.** The loader finds the module, the registry assembles the final class, the UI shows the type in the dropdown.
 
-Real examples in this repository: `broker/broker.type`, `collector/collector.type`, `grid/grid.type`, `execution/execution.type`.
+Real examples in this repository: `broker/broker.type`, `collector/collector.type`, `grid/grid.type`, `grid_analyst/grid_analyst.type`, `execution/execution.type`.
 
 ## Inter-Bot Data Exchange
 
@@ -436,8 +483,9 @@ On bot stop/removal, `BotManager` clears references to it from the `dynamics` of
 |---|---|---|
 | collector | broker | `get_ohlcv` (`candles`, `ohlcv`), `get_symbols`, `get_markets`, `get_supported_market_types`, `get_broker_status` |
 | collector (planned) | broker | `get_trades` (`trades`, `raw_trades`) — raw trade buffer for future fast mode; not consumed by any reference module yet |
+| grid_analyst | collector | `candles` (`ohlcv`), `market_info` (`market_info`, `market_context`) |
 | grid | collector | `candles` (`ohlcv`) |
-| grid | analyst (optional) | `signal` (`close`, `direction`) |
+| grid | grid_analyst (optional) | `grid_parameters` (`grid_parameters`, `analyst_parameters`) |
 | execution | grid | `signal`, `timeout`, `execution_reserve_sec`, `request_close_position`, `constants` |
 | execution | broker | `get_latest_price`, `get_broker_status`, `get_market`, `get_markets`, `create_market_order`, `create_limit_order`, `cancel_order`, `fetch_order`, `fetch_open_orders`, `fetch_positions`, `fetch_balance`, `set_leverage`, `panic_close`, `get_order_updates`, `cleanup_order_updates`, `register_key_owner`, `unregister_key_owner` |
 | execution → grid (feedback) | grid | `record_execution` (`grid_fill`, `execution`, `fill_order`) |
@@ -514,7 +562,7 @@ Each bot stores its config in `bot_settings` inside its local DB. Recommended fi
 | `market_type`       | `spot` / `futures`                                                 |
 | `exchange_provider` | `ccxt` (default) / `tbotex` — normalized on save                   |
 | `data_db_path`      | `data/bot_<id>.db` (set by `add_bot`)                              |
-| `bot_type`          | Set by the system (`broker`/`collector`/`grid`/`execution`)        |
+| `bot_type`          | Set by the system (`broker`/`collector`/`grid`/`grid_analyst`/`execution`) |
 
 Broker-specific:
 
@@ -540,11 +588,26 @@ Grid-specific:
 | Key                        | Description                                                       |
 |----------------------------|-------------------------------------------------------------------|
 | `collector_bot_id`         | source of candles                                                 |
-| `analyst_bot_id`           | optional entry/exit gate                                          |
+| `analyst_bot_id`           | optional `grid_analyst`; parameters arrive via `grid_parameters`  |
 | `leverage`                 | used in PnL computations                                          |
 | `averaging_strategy`       | `equal` / `sum_prev` / `double` / `triple`                        |
 | `max_averaging_count_initial` | reset value after a position close                             |
+| `smart_averaging_increment` | extra levels added by smart averaging; runtime cap = initial + increment |
+| `analyst_applied`          | internal marker of the last applied analyst result                |
 | `skipped_position_ids`     | JSON array of positions that need manual review                   |
+
+`grid_analyst`-specific:
+
+| Key | Description |
+|---|---|
+| `collector_bot_id` | Collector used through `ExchangeHandle` |
+| `leverage`, `averaging_strategy`, `max_averaging_count` | grid parameter context |
+| `breakeven_pnl` | minimum acceptable side target |
+| `breakout_share` | breakout threshold as a fraction of `W` |
+| `min_series_length`, `center_shift_limit` | acceptance / centrality parameters |
+| `stale_candles` | stale window |
+| `poll_interval_sec` | optional poll override |
+| `history_limit`, `history_trim_share` | price-history retention |
 
 Execution-specific:
 

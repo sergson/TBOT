@@ -49,5 +49,12 @@ def load_modules(modules_path: str = "modules") -> List[str]:
             import traceback
             traceback.print_exc()
 
+    # All modules are imported — report requests whose base never appeared.
+    # (local imports: avoid a circular core.loader dependency)
+    from .registry import bot_registry
+    from .database import flush_pending as flush_model_pending
+    bot_registry.flush_pending()
+    flush_model_pending()
+
     logger.debug(f"Loaded modules: {loaded}")
     return loaded

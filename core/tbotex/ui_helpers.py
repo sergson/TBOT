@@ -48,7 +48,7 @@ def normalize_exchange_provider(value) -> str:
 def register_exchange_provider_callback(app, field_type):
     """Register callback for exchange_provider dropdown options/value/disabled.
 
-    field_type: 'execution-field' (grid/collector — патч G).
+    field_type: 'execution-field' (grid/collector — patch G).
     """
     @app.callback(
         Output({'type': field_type, 'field': 'exchange_provider'}, 'options'),

@@ -601,10 +601,11 @@ def render_bots(trigger, editing_bots, pathname, relayout_store):
     Input({'type': 'history-graph', 'index': ALL}, 'relayoutData'),
     Input({'type': 'execution-graph', 'index': ALL}, 'relayoutData'),
     Input({'type': 'collector-graph', 'index': ALL}, 'relayoutData'),
+    Input({'type': 'analyst-graph', 'index': ALL}, 'relayoutData'),
     State('relayout-store', 'data'),
     prevent_initial_call=True
 )
-def save_relayout(_grid, _hist, _exec, _coll, stored):
+def save_relayout(_grid, _hist, _exec, _coll, _analyst, stored):
     ctx = callback_context
     if not ctx.triggered:
         return no_update
@@ -669,8 +670,16 @@ def toggle_bot(n_clicks, trigger, btn_id):
 
 	# --- actual click ---
     try:
+        if bot_manager.is_protected(bot_id):
+            logger.warning(
+                f"toggle_bot({bot_id}): bot is protected — refusing")
+            perf_logger.set_mood('cancel')
+            return _label()
         if bot['status'] in ('running', 'paused'):
-            bot_manager.stop_bot(bot_id)
+            if not bot_manager.stop_bot(bot_id):
+                logger.warning(
+                    f"toggle_bot({bot_id}): stop refused — status unchanged")
+                return _label()
             update_bot_status(bot_id, 'stopped')
             return "Start"
         else:
@@ -726,8 +735,13 @@ def delete_bot_callback(n_clicks_list, ids_list, trigger):
     for i, id_dict in enumerate(ids_list):
         if id_dict['index'] == bot_id and n_clicks_list[i]:
             try:
-                bot_manager.remove_bot(bot_id)
-                delete_bot(bot_id)
+                # 2.5: deletion is performed by the manager; a refusal must not
+                # lead to removal of the record in config.db.
+                if not bot_manager.remove_bot(bot_id):
+                    logger.warning(
+                        f"delete_bot_callback({bot_id}): removal refused")
+                    perf_logger.set_mood('cancel')
+                    return no_update
                 perf_logger.set_mood('happy')
                 return trigger + 1
             except Exception as e:

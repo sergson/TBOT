@@ -12,6 +12,7 @@ import threading
 from collections import defaultdict
 from typing import Optional, List, Dict, Any, Tuple, Type, cast
 from .logger import perf_logger
+from . import registration
 
 logger = perf_logger.get_logger('database', 'database')
 
@@ -123,34 +124,89 @@ class ModelMeta(type):
             if isinstance(value, Field):
                 fields[key] = value
 
-        if _name or _inherit:
-            if _inherit and not _name:
-                base_model = MODEL_REGISTRY.get(_inherit)
-                if not base_model:
-                    raise ValueError(f"Cannot inherit from unknown model '{_inherit}'")
-                base_model.get_fields().update(fields)
-                logger.debug(f"Model extension applied to '{_inherit}' with fields: {list(fields.keys())}")
-                return base_model
-            else:
-                if _name in MODEL_REGISTRY:
-                    existing = MODEL_REGISTRY[_name]
-                    existing.get_fields().update(fields)
-                    logger.debug(f"Model '{_name}' extended with fields: {list(fields.keys())}")
-                    return existing
+        if not (_name or _inherit):
+            return cls
 
-                model_cls = cast("Type[Model]", cls)
-                model_cls._name = _name
-                model_cls._fields = fields
+        kind = registration.classify(_name, _inherit, MODEL_REGISTRY.__contains__)
 
-                # NEW: do not auto-generate _table if the model is dynamic
-                if not getattr(cls, '_dynamic', False):
-                    if not getattr(cls, '_table', None):
-                        model_cls._table = _name.replace('.', '_')
-                # else: keep _table as is (possibly None)
+        if kind == registration.DECL_NONE:
+            return cls
 
-                MODEL_REGISTRY[_name] = model_cls
-                logger.debug(f"Registered model '{_name}' -> table '{cls._table}' with fields: {list(fields.keys())}")
+        if kind == registration.DECL_ERROR:
+            raise registration.repeated_name_error(
+                _name, MODEL_REGISTRY.get(_name), cls)
+
+        if not registration.base_ready(
+                kind, _inherit, MODEL_REGISTRY.__contains__):
+            cls._name = _name or _inherit
+            cls._fields = fields
+            _PENDING_MODEL.setdefault(_inherit, []).append((kind, cls))
+            logger.debug(
+                f"Deferred model {kind} '{cls.__name__}' waiting for "
+                f"'{_inherit}'")
+            return cls
+
+        return _register_declaration(kind, cls, _name, _inherit, fields)
+
+_PENDING_MODEL: Dict[str, List[Tuple[str, Type["Model"]]]] = {}
+
+
+def _register_declaration(kind: str, cls, _name, _inherit, fields):
+    """Apply a model declaration under the unified contract (2.1)."""
+    if kind in (registration.DECL_EXTEND, registration.DECL_EXTEND_SELF):
+        base_model = MODEL_REGISTRY[_inherit]
+        base_model.get_fields().update(fields)
+        logger.debug(
+            f"Model extension applied to '{_inherit}' with fields: "
+            f"{list(fields.keys())}")
+        return base_model
+
+    if kind == registration.DECL_PROTOTYPE:
+        base_model = MODEL_REGISTRY[_inherit]
+        merged: Dict[str, Field] = dict(base_model.get_fields())
+        merged.update(fields)      # own declarations override the base
+        cls._name = _name
+        cls._fields = merged
+        # _dynamic — own declaration only, not inherited:
+        # otherwise a dynamic model prototype stays without a table.
+        if not cls.__dict__.get('_dynamic', False):
+            if not cls.__dict__.get('_table'):
+                cls._table = _name.replace('.', '_')
+        MODEL_REGISTRY[_name] = cls
+        logger.debug(
+            f"Registered prototype model '{_name}' from '{_inherit}' -> "
+            f"table '{cls._table}' with fields: {list(merged.keys())}")
         return cls
+
+    # DECL_NEW
+    cls._name = _name
+    cls._fields = fields
+    # NEW: do not auto-generate _table if the model is dynamic
+    if not getattr(cls, '_dynamic', False):
+        if not getattr(cls, '_table', None):
+            cls._table = _name.replace('.', '_')
+    # else: keep _table as is (possibly None)
+    MODEL_REGISTRY[_name] = cls
+    logger.debug(
+        f"Registered model '{_name}' -> table '{cls._table}' with fields: "
+        f"{list(fields.keys())}")
+    return cls
+
+
+def flush_pending(report_unresolved: bool = True) -> int:
+    """Report models whose base never appeared."""
+    if not _PENDING_MODEL:
+        return 0
+    pending = _PENDING_MODEL.copy()
+    _PENDING_MODEL.clear()
+    if report_unresolved:
+        for base_name, entries in pending.items():
+            classes = ', '.join(c.__name__ for _, c in entries)
+            logger.error(
+                f"Model registration: {len(entries)} declaration(s) wait for "
+                f"unknown base '{base_name}': {classes} — not registered")
+    return len(pending)
+
 
 class Model(metaclass=ModelMeta):
     _name: Optional[str] = None
@@ -660,9 +716,17 @@ class DBSQLite3:
         self.conn.close()
 
     def drop_table(self, table_name: str):
+        # 2.3: a dropped table must not stay in manager caches,
+        # otherwise the manager keeps referencing a nonexistent table
+        # and every write fails with "no such table".
         with self.lock:
             self.conn.execute(f"DROP TABLE IF EXISTS {table_name}")
             self.conn.commit()
+            for key in [k for k in self._dynamic_managers if k[1] == table_name]:
+                del self._dynamic_managers[key]
+            for name, manager in list(self._managers.items()):
+                if manager.table_name == table_name:
+                    del self._managers[name]
 
     def list_tables(self) -> List[str]:
         with self.lock:
