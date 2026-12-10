@@ -1,4 +1,4 @@
-# app.py (version 0.5.0)
+# app.py (version 0.5.9)
 # Copyright (c) 2026 sergson (https://github.com/sergson)
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
