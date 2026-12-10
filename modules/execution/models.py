@@ -139,7 +139,6 @@ class ExecutionStats(Model):
 @auto_reg
 class ExecutionBot(BaseBot):
     _name = "execution.bot"
-    _inherit = "base.bot"
 
     def __init__(self, bot_id, manager=None):
         super().__init__(bot_id, manager)

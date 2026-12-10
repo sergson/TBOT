@@ -6,6 +6,7 @@
 
 from typing import Dict, Type, Optional, List
 from .logger import perf_logger
+from . import registration
 import re
 
 logger = perf_logger.get_logger('registry', 'app')
@@ -18,10 +19,11 @@ class BotRegistry:
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance._models = {}
-            cls._instance._pending_inherits = {}
+            cls._instance._pending = {}
         return cls._instance
 
     def register(self, cls: Type) -> Type:
+        """Registration under the unified `_name` / `_inherit` contract (2.1)."""
         name = getattr(cls, '_name', None)
         inherit = getattr(cls, '_inherit', None)
         logger.debug(f"Register: cls={cls.__name__}, name={name}, inherit={inherit}")
@@ -29,40 +31,77 @@ class BotRegistry:
         if name and not re.match(r'^[a-zA-Z0-9_.]+$', name):
             raise ValueError(f"Invalid _name '{name}': must match [a-zA-Z0-9_.]+")
 
-        if not name and not inherit:
+        kind = registration.classify(name, inherit, self._models.__contains__)
+
+        if kind == registration.DECL_NONE:
             logger.debug(f"Register: {cls.__name__} does not participate in inheritance system")
             return cls
 
-        if name:
-            if name in self._models:
-                existing = self._models[name]
-                new_cls = type(name, (cls, existing), {})
-                self._models[name] = new_cls
-                logger.debug(f"Register: Extended existing model '{name}'")
-                return new_cls
-            else:
-                self._models[name] = cls
-                logger.debug(f"Register: Registered new model '{name}'")
-                if name in self._pending_inherits:
-                    for ext_cls in self._pending_inherits[name]:
-                        self._apply_inherit(name, ext_cls)
-                    del self._pending_inherits[name]
-                return cls
+        if kind == registration.DECL_ERROR:
+            raise registration.repeated_name_error(
+                name, self._models.get(name), cls)
 
-        elif inherit:
-            if inherit in self._models:
-                self._apply_inherit(inherit, cls)
-                logger.debug(f"Register: Applied extension to '{inherit}' from {cls.__name__}")
-                return self._models[inherit]
-            else:
-                self._pending_inherits.setdefault(inherit, []).append(cls)
-                logger.debug(f"Register: Deferred extension for '{inherit}' from {cls.__name__}")
-                return cls
+        if kind == registration.DECL_NEW:
+            self._models[name] = cls
+            logger.debug(f"Register: Registered new model '{name}'")
+            self._apply_pending(name)
+            return cls
 
-    def _apply_inherit(self, base_name: str, extension_cls: Type):
-        base_cls = self._models[base_name]
-        new_cls = type(base_name, (extension_cls, base_cls), {})
-        self._models[base_name] = new_cls
+        if not registration.base_ready(kind, inherit, self._models.__contains__):
+            self._pending.setdefault(inherit, []).append((kind, cls))
+            logger.debug(
+                f"Register: Deferred {kind} for '{inherit}' from {cls.__name__}")
+            return cls
+
+        return self._merge(kind, cls, inherit)
+
+    def _merge(self, kind: str, cls: Type, inherit: str) -> Type:
+        base_cls = self._models[inherit]
+        if kind == registration.DECL_PROTOTYPE:
+            target_name = getattr(cls, '_name', None) or inherit
+        else:
+            target_name = inherit
+        try:
+            merged = type(target_name, (cls, base_cls), {})
+        except TypeError as e:
+            raise registration.mro_error(
+                kind, cls, base_cls, target_name) from e
+        self._models[target_name] = merged
+        if kind == registration.DECL_PROTOTYPE:
+            logger.debug(
+                f"Register: Prototype '{target_name}' from '{inherit}'")
+        else:
+            logger.debug(
+                f"Register: Applied extension to '{target_name}' "
+                f"from {cls.__name__}")
+        return merged
+
+    def _apply_pending(self, base_name: str):
+        """Apply deferred requests that waited for the `base_name` base."""
+        entries = self._pending.pop(base_name, None)
+        if not entries:
+            return
+        for kind, cls in entries:
+            try:
+                self._merge(kind, cls, base_name)
+            except Exception as e:
+                logger.error(
+                    f"Register: pending {kind} for '{base_name}' from "
+                    f"{cls.__name__} failed: {e}")
+
+    def flush_pending(self, report_unresolved: bool = True) -> int:
+        """Report requests whose base never appeared."""
+        if not self._pending:
+            return 0
+        pending = self._pending
+        self._pending = {}
+        if report_unresolved:
+            for base_name, entries in pending.items():
+                classes = ', '.join(c.__name__ for _, c in entries)
+                logger.error(
+                    f"Register: {len(entries)} declaration(s) wait for "
+                    f"unknown base '{base_name}': {classes} — not registered")
+        return len(pending)
 
     def get_model(self, name: str) -> Optional[Type]:
         return self._models.get(name)

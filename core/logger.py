@@ -73,6 +73,10 @@ LOGGER_LEVEL_MAP = {
 # Logging levels
 LOGGER_LEVELS = tuple(LOGGER_LEVEL_MAP.keys())
 
+# 2.4: state indication keys — not logging levels.
+# Level handling (LOGGER_LEVEL_MAP) is unchanged.
+MOOD_KEYS = frozenset(('happy', 'cancel', 'normal'))
+
 # Default level for each object
 DEFAULT_LOG_LEVEL = 'ERROR'
 
@@ -621,8 +625,11 @@ class PerformanceLogger:
         """Puts mood into deque. Never blocks.
         Throttling: same pair (module_type, mood) not more than once per second.
         """
-        if not self.is_enabled(module_type, mood):
-            return
+        # 2.4: indication mood keys bypass the level filter;
+        # level moods (from MoodLogHandler) are filtered as before.
+        if mood not in MOOD_KEYS:
+            if not self.is_enabled(module_type, mood):
+                return
         now = time.time()
         key = (module_type, mood)
         if key == self._last_mood and (now - self._last_mood_time) < 1.0:

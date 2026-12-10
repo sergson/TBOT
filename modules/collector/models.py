@@ -77,10 +77,24 @@ class Candle(Model):
     tbot_utc_stamp_ns = Integer(index=True)
 
 
+class CollectorTableMap(Model):
+    """2.2: owner of the dynamic candle table (table_name -> symbol).
+
+    Needed so that "one normalized name — different raw symbols" does not
+    silently mix instruments in one table.
+    """
+
+    _name = 'collector.table_map'
+    _table = 'collector_table_map'
+
+    table_name = Char(primary_key=True, required=True)
+    symbol = Char(required=True)
+    created_at_ns = Integer()
+
+
 @auto_reg
 class CollectorBot(BaseBot):
     _name = "collector.bot"
-    _inherit = "base.bot"
 
     def __init__(self, bot_id: int, manager=None):
         super().__init__(bot_id, manager)
@@ -94,6 +108,60 @@ class CollectorBot(BaseBot):
         self._broker_id = None
         self._broker_restart_last_ns = 0
         self._candle_table_name = None
+        self.fetch_interval = 60
+
+    # ---------- candle table ownership (2.2) ----------
+
+    def _resolve_candle_table(self, symbol: str) -> str:
+        """Table name for a symbol + ownership check (2.2)."""
+        table = safe_table_name(symbol)
+        table_present = table in self.env.list_tables()
+        existing = self.env['collector.table_map'].search(
+            [('table_name', '=', table)], limit=1)
+
+        if existing and existing[0].symbol != symbol:
+            if table_present:
+                raise ValueError(
+                    f"symbol {symbol!r} maps to table {table!r}, already used "
+                    f"by {existing[0].symbol!r} — refusing to start to avoid "
+                    f"mixing instruments")
+            # stale record: the table is gone, the name is free
+            existing[0].write({'symbol': symbol,
+                               'created_at_ns': self.get_time_ns()})
+            return table
+
+        if not existing:
+            if table_present:
+                self.logger.warning(
+                    f"table {table!r} adopted for symbol {symbol!r} "
+                    f"(no ownership record)")
+            self.env['collector.table_map'].create([{
+                'table_name': table,
+                'symbol': symbol,
+                'created_at_ns': self.get_time_ns(),
+            }])
+        return table
+
+    def _release_candle_table(self, table: str):
+        """Release the owner record after dropping the table."""
+        if not table:
+            return
+        try:
+            recs = self.env['collector.table_map'].search(
+                [('table_name', '=', table)])
+            if recs:
+                recs.unlink()
+        except Exception as e:
+            self.logger.warning(
+                f"releasing table owner {table!r} failed: {e}")
+
+    def _save_start_error(self, reason: str):
+        """Start refusal reason — for the card and logs."""
+        try:
+            self.config['_start_error'] = reason
+            update_bot_config(self.bot_id, {'_start_error': reason})
+        except Exception as e:
+            self.logger.warning(f"saving _start_error failed: {e}")
 
     # ---------- broker ----------
 
@@ -169,7 +237,14 @@ class CollectorBot(BaseBot):
 
         symbol = self.config.get('symbol')
         if symbol:
-            self._candle_table_name = safe_table_name(symbol)
+            try:
+                self._candle_table_name = self._resolve_candle_table(symbol)
+            except ValueError as e:
+                self.logger.error(str(e))
+                self._save_start_error(str(e))
+                update_bot_status(self.bot_id, 'stopped')
+                self.running = False
+                return
 
         fast = is_fast_timeframe(tf)
         current_mode = 'fast' if fast else 'slow'
@@ -254,6 +329,8 @@ class CollectorBot(BaseBot):
                 self.env.drop_table(self._candle_table_name)
             except Exception as e:
                 self.logger.warning(f"Dropping table failed: {e}")
+            else:
+                self._release_candle_table(self._candle_table_name)
         elif rebuild_coarser:
             self.logger.info(
                 f"Rebuilding candle table {self._candle_table_name!r}: "
@@ -268,6 +345,8 @@ class CollectorBot(BaseBot):
                     self.env.drop_table(self._candle_table_name)
                 except Exception as e2:
                     self.logger.warning(f"Dropping table failed: {e2}")
+                else:
+                    self._release_candle_table(self._candle_table_name)
                 # Verify table is actually empty before trusting
                 # _last_run_tf. If both rebuild AND drop failed, aborting
                 # start() is safer than persisting a new TF over a
@@ -470,7 +549,7 @@ class CollectorBot(BaseBot):
             symbol = self.config.get('symbol')
             if not symbol:
                 raise ValueError("Symbol not set")
-            self._candle_table_name = safe_table_name(symbol)
+            self._candle_table_name = self._resolve_candle_table(symbol)
         return self.env.get_model_manager(
             'collector.candle', self._candle_table_name)
 
@@ -512,7 +591,7 @@ class CollectorBot(BaseBot):
                 await asyncio.sleep(10)
                 continue
 
-            fetch_interval = max(5, min(fetch_interval_sec // 4, 60))
+            self.fetch_interval = max(5, min(fetch_interval_sec // 4, 60))
             candle_manager = self._get_candle_manager()
 
             try:
@@ -537,7 +616,7 @@ class CollectorBot(BaseBot):
                     limit=fetch_limit,
                 )
                 if not candles:
-                    await asyncio.sleep(fetch_interval)
+                    await asyncio.sleep(self.fetch_interval)
                     continue
 
                 self._upsert_candles(candle_manager, candles)
@@ -556,7 +635,7 @@ class CollectorBot(BaseBot):
                 self.logger.error(
                     f"Error in collector loop: {e}", exc_info=True)
 
-            await asyncio.sleep(fetch_interval)
+            await asyncio.sleep(self.fetch_interval)
 
     def _upsert_candles(self, candle_manager, candles):
         """Batch check + batch create/update. candles — list of dicts with
@@ -814,7 +893,17 @@ class CollectorBot(BaseBot):
         new_fast = is_fast_timeframe(new_tf)
 
         # --- Side effect: symbol change → drop old dynamic table ---
-        new_table = safe_table_name(new_symbol) if new_symbol else None
+        new_table = None
+        if new_symbol:
+            try:
+                new_table = self._resolve_candle_table(new_symbol)
+            except ValueError as e:
+                self.logger.error(str(e))
+                self._save_start_error(str(e))
+                self.config = new_config
+                self.running = False
+                update_bot_status(self.bot_id, 'stopped')
+                return
         symbol_changed = bool(old_table and new_table and old_table != new_table)
         if symbol_changed:
             try:
@@ -822,6 +911,8 @@ class CollectorBot(BaseBot):
                 self.logger.info(f"Dropped old table {old_table}")
             except Exception as e:
                 self.logger.warning(f"Dropping {old_table} failed: {e}")
+            else:
+                self._release_candle_table(old_table)
 
         # --- Apply new config ---
         self.config = new_config
@@ -876,6 +967,12 @@ class CollectorBot(BaseBot):
                 "getter": self._get_symbol,
                 "setter": None,
             },
+            "market_info": {
+                "keywords": ["market_info", "market_context",
+                              "collector_market", "timeframe"],
+                "getter": self._get_market_info,
+                "setter": None,
+            },
         }
 
     async def _get_ohlcv_data(self, limit=500):
@@ -890,6 +987,28 @@ class CollectorBot(BaseBot):
 
     async def _get_symbol(self):
         return self.config['symbol']
+
+    async def _get_market_info(self):
+        """v11 §7.1: market metadata for grid_analyst (read-only).
+
+        `timeframe_seconds` is computed by the collector itself so the consumer
+        does not parse the TF string (including `1s`, which the grid parser does not support).
+        """
+        tf = self.config.get('timeframe', '1m')
+        try:
+            tf_seconds = timeframe_to_ms(tf) // 1000
+        except (TypeError, ValueError):
+            tf_seconds = 0
+        return {
+            'exchange': self.config.get('exchange'),
+            'market_type': self.config.get('market_type'),
+            'symbol': self.config.get('symbol'),
+            'timeframe': tf,
+            'timeframe_seconds': tf_seconds,
+            'candle_table': self._candle_table_name,
+            'fast_mode': is_fast_timeframe(tf),
+            'fetch_interval_seconds':self.fetch_interval
+        }
 
     def _close_db(self):
         if hasattr(self, 'env'):

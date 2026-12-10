@@ -168,7 +168,7 @@ The order of checks matters:
 
 1. **Scale check** — `real_timestamp_scale` must be `'tbot_utc_ns'`; otherwise the feedback is dropped with an error log.
 2. **Position-id filter** — if `data['position_id']` doesn't match `self._position_id`, WARNING + ignore.
-3. **Panic `-3` branch** — only applied if `_force_reset_pending` is set; otherwise treated as a late feedback and ignored.
+3. **Panic `-999999` branch** — only applied if `_force_reset_pending` is set; otherwise treated as a late feedback and ignored.
 4. **Strict search** — by `(position_id, signal_number, signal_timestamp)`.
 5. **Already-real handling**:
    - Entry/averaging (`signal_number >= 0`) — ignored (idempotent).
@@ -265,7 +265,7 @@ def get_capabilities(self):
 - **`request_close_position()`** — if no real execution exists (`_get_last_executed()` returns `None`) or the price is unavailable — resets the plan locally. Otherwise creates a `-2` close signal and, in single-bot mode, closes immediately.
 - **`force_reset_position()`** — panic reset.
   - **Single-bot mode** (`execution_timeout_sec == 0`) — immediate local reset.
-  - **Two-bot mode** — creates `-3` panic signal, sets `_force_reset_pending=True` and `_force_reset_deadline_ns = now + FORCE_RESET_TIMEOUT_NS (30 s)`. When feedback arrives — resets. When the deadline passes — resets locally as-is with an error log.
+  - **Two-bot mode** — creates `-999999` panic signal, sets `_force_reset_pending=True` and `_force_reset_deadline_ns = now + FORCE_RESET_TIMEOUT_NS (30 s)`. When feedback arrives — resets. When the deadline passes — resets locally as-is with an error log.
 
 ---
 
@@ -279,7 +279,7 @@ def get_capabilities(self):
 |--------------------------|------------|-------|
 | `id`                     | INTEGER PK | Auto-increment |
 | `position_id`            | TEXT       | UUID of the current position, indexed |
-| `signal_number`          | INTEGER    | `0` entry, `1..N` averaging, `-1` liquidation, `-2` close, `-3` panic (execution-side), `< SMART_REVERSE_BASE` smart reverse |
+| `signal_number`          | INTEGER    | `0` entry, `1..N` averaging, `-1` liquidation, `-2` close, `-999999` panic (execution-side), `< SMART_REVERSE_BASE` smart reverse |
 | `current_price`          | REAL       | Market price at signal creation / update |
 | `current_timestamp`      | INTEGER    | Exchange candle timestamp |
 | `tbot_utc_stamp_ns`      | INTEGER    | TBOT UTC of the row write, indexed |

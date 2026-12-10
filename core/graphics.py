@@ -311,7 +311,7 @@ def info_panel(rows, title=None):
         value_style = {'fontSize': styles.FONT_SIZE_COMPACT, **overrides}
         children.append(html.Div([
             html.Span(f"{label}: ", style={
-                'flex': '0 0 100px',
+                'flex': '0 0 200px',
                 'fontWeight': 'bold',
                 'fontSize': styles.FONT_SIZE_COMPACT,
                 'overflow': 'hidden',

@@ -197,11 +197,16 @@ class BotManager:
             return
         self._create_instance(bot_id)
 
-    def remove_bot(self, bot_id: int):
+    def is_protected(self, bot_id: int) -> bool:
+        """2.5: protected bot (broker) — the only infrastructure instance."""
+        return bot_id in self._protected_bots
+
+    def remove_bot(self, bot_id: int) -> bool:
+        """Remove a bot. False means refusal (including a protected bot)."""
         if bot_id in self._protected_bots:
             logger.warning(
                 f"remove_bot({bot_id}): bot is protected — refusing")
-            return
+            return False
         if bot_id in self.bots:
             self.stop_bot(bot_id)
             bot = self.bots[bot_id]
@@ -235,6 +240,8 @@ class BotManager:
             logger.error(
                 f"remove_bot({bot_id}): delete_bot failed: {e}",
                 exc_info=True)
+            return False
+        return True
 
     # ---------- exchange ----------
 
@@ -298,24 +305,28 @@ class BotManager:
             lambda f, bid=bot_id: self._on_bot_start_done(bid, f))
         perf_logger.set_mood('happy')
 
-    def stop_bot(self, bot_id: int):
+    def stop_bot(self, bot_id: int) -> bool:
+        """Stop a bot. False means refusal (including a protected bot)."""
         if bot_id in self._protected_bots:
             logger.warning(
                 f"stop_bot({bot_id}): bot is protected — refusing")
-            return
+            return False
         bot = self.bots.get(bot_id)
         if bot is None or self.loop is None:
-            return
+            return False
         future = asyncio.run_coroutine_threadsafe(bot.stop(), self.loop)
         try:
             future.result(timeout=5)
             perf_logger.set_mood('happy')
+            return True
         except concurrent.futures.TimeoutError:
             logger.warning(
                 f"stop_bot({bot_id}): stop() > 5s, continuing in background")
+            return True
         except Exception as e:
             logger.error(
                 f"Error stopping bot {bot_id}: {e}", exc_info=True)
+            return False
 
     # ---------- restart (D5) ----------
 

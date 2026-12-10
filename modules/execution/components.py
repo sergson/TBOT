@@ -39,6 +39,7 @@ _BOT_TYPE_LABELS = {
     'grid': 'Grid Bot',
     'collector': 'Collector Bot',
     'analyst': 'Analyst Bot',
+    'grid_analyst': 'Analyst Bot',
     'execution': 'Execution Bot',
 }
 
@@ -535,7 +536,7 @@ def _render_account_card(config):
     age_s = max(0, (_now_ns() - at_ns) // 1_000_000_000) if at_ns else 0
 
     return html.Div([
-        html.Span("Счёт: ", style={'fontWeight': 'bold',
+        html.Span("Account: ", style={'fontWeight': 'bold',
                                    'fontSize': ui_compact.FONT_SIZE_COMPACT}),
         html.Span(" · ".join(lines),
                   style={'fontSize': ui_compact.FONT_SIZE_COMPACT,
@@ -593,7 +594,7 @@ def _query_db_fill_stats(bot_id):
 
 
 def _query_db_fill_stats_via_capability(bot_id, bot_manager, loop):
-    """С4: try capability first, fall back to direct SQL."""
+    """C4: try capability first, fall back to direct SQL."""
     bot = bot_manager.bots.get(bot_id)
     if bot and loop:
         method = getattr(bot, '_get_db_fill_stats', None)
