@@ -71,6 +71,10 @@ class AnalystChannels(Model):
     averaging_strategy = Char()
     normalization_reference_price = Float()
     normalization_generation = Integer(index=True)
+    confirm_at_ns = Integer()
+    expand_until_ns = Integer()
+    fixed_side = Char()
+    width_limit = Float()
     valid = Boolean(default=True)
     invalid_reason = Char()
 
@@ -822,8 +826,11 @@ class GridAnalystBot(BaseBot):
                     closed_at = max(closed_at, int(active.opened_at_ns))
                 self.store.deactivate(
                     result.deactivate_channel_id, closed_at)
-            self.store.drop_building_channels(int(result.generation))
-            channel_id = self.store.create_channel(result.channel)
+            # Bootstrap is a temporary candidate, not a channel anchor.
+            self.store.drop_bootstrap_channels(int(result.generation))
+            # One row per anchor: promote an existing building at the
+            # same anchor; keep all other building anchors for the chart.
+            channel_id = self.store.promote_or_create_channel(result.channel)
         else:
             # building — visualization only; active is not replaced
             if (result.channel is not None

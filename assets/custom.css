@@ -43,7 +43,7 @@
 .header-indicator::before {
     font-family: ui-monospace, monospace; /* Monospace font required */
     display: inline-block;
-    width: 4.5ch;          /* Strictly reserve space for 5 characters */
+    width: 4.5ch;          /* Strictly reserve space*/
     text-align: center;    /* Center the face within this space */
     letter-spacing: -0.5px; /* Slightly tighten so special characters don't break */
     white-space: nowrap;   /* Prevents line breaks inside this element */
@@ -115,7 +115,7 @@ details.mood-normal .header-indicator::before {
 
 
 /* ==================================================================== */
-/* UI-Compact v2 — v10 §3 (адаптация под Dash 3.x / Radix UI)          */
+/* UI-Compact (adaptation for Dash 3.x / Radix UI)          */
 /* ==================================================================== */
 
 /* --- radio / checklist --- */
@@ -178,11 +178,11 @@ details.mood-normal .header-indicator::before {
 }
 
 /* ==================================================================== */
-/* Выпадающее меню Dash 3.x (Radix UI) — замена .Select__*              */
-/* ГЛОБАЛЬНО, без скоупа — чтобы работало в любом месте страницы        */
+/* Dash 3.x dropdown menu (Radix UI) — replacement for .Select__*       */
+/* GLOBAL, unscoped — so it works anywhere on the page                  */
 /* ==================================================================== */
 
-/* ===== Кнопка-триггер (закрытое состояние) ===== */
+/* ===== Trigger button (closed state) ===== */
 .dash-dropdown {
     height: 18px !important;
     min-height: 18px !important;
@@ -195,7 +195,7 @@ details.mood-normal .header-indicator::before {
     box-shadow: none !important;
 }
 
-/* Внутренний grid-контейнер кнопки */
+/* Inner grid container of the button */
 .dash-dropdown .dash-dropdown-grid-container {
     height: 18px !important;
     display: flex !important;
@@ -204,7 +204,7 @@ details.mood-normal .header-indicator::before {
     margin: 0 !important;
 }
 
-/* Текст выбранного значения */
+/* Selected value text */
 .dash-dropdown .dash-dropdown-value {
     height: 18px !important;
     line-height: 18px !important;
@@ -221,7 +221,7 @@ details.mood-normal .header-indicator::before {
     margin: 0 !important;
 }
 
-/* Стрелка и крестик очистки */
+/* Arrow and clear (x) icon */
 .dash-dropdown .dash-dropdown-clear,
 .dash-dropdown .dash-dropdown-trigger-icon {
     height: 15px !important;
@@ -231,14 +231,14 @@ details.mood-normal .header-indicator::before {
     text-decoration: none !important;
 }
 
-/* ===== Выпадающее меню (портал — без скоупа) ===== */
+/* ===== Dropdown menu (portal — unscoped) ===== */
 .dash-dropdown-content {
     padding: 0 !important;
     font-size: 14px !important;
     z-index: 10 !important;
 }
 
-/* Строка поиска */
+/* Search row */
 .dash-dropdown-search-container {
     height: 22px !important;
     min-height: 22px !important;
@@ -258,14 +258,14 @@ details.mood-normal .header-indicator::before {
     flex-shrink: 0;
 }
 
-/* ===== Контейнер списка ===== */
+/* ===== List container ===== */
 .dash-options-list,
 .dash-dropdown-options {
     padding: 0 !important;
     margin: 0 !important;
 }
 
-/* Опции в списке */
+/* Options in the list */
 .dash-options-list-option,
 .dash-dropdown-option {
     min-height: 18px !important;
@@ -295,7 +295,7 @@ details.mood-normal .header-indicator::before {
     margin: 0 !important;
 }
 
-/* Активная (выбранная) опция */
+/* Active (selected) option */
 .dash-options-list-option.selected {
     background: #eef !important;
 }

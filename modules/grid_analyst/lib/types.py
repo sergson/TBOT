@@ -45,6 +45,10 @@ class Channel:
     liquidation: float
     normalization_generation: int
     timeframe_seconds: int
+    confirm_at_ns: int = 0
+    expand_until_ns: int = 0
+    fixed_side: str = ''
+    width_limit: float = 0.0
 
     # ---- geometry at a point in time ----
     def upper_at(self, ts_ns: int, tf_ns: int) -> float:

@@ -530,10 +530,10 @@ def detect_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
     if direction is None or break_idx is None:
         return None
 
-    if out_idx is not None and out_idx == break_idx:
-        # the candle both broke the boundary and passed the threshold:
-        # take the next closed candle as the exit point
-        out_idx = out_idx + 1 if out_idx + 1 < len(closed) else None
+    if out_idx is not None and out_idx < break_idx + 2:
+        # confirmation must be at least the third candle from c0
+        target = break_idx + 2
+        out_idx = target if target < len(closed) else None
 
     return {
         'direction': direction,
@@ -550,9 +550,8 @@ def build_from_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
                         anchor: Optional[dict] = None) -> Optional[Channel]:
     """Channel from c0/c1.
 
-    c0 — anchor point on the base boundary. By default it is taken from the closed
-    candle; if a live anchor is passed, its time and level are used.
-    Width grows to t(c0) + 3*(t(c1)-t(c0)) and no more than 3*base.width.
+    Initial width is c0..c1. Expansion starts on the candle after c1 and
+    lasts 3*(t(c1)-t(c0)); the window is stored on the channel.
     """
     base_channel = base or inp.channel
     assert base_channel is not None
@@ -583,42 +582,41 @@ def build_from_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
     steps_total = (t1 - t0) / tf_ns
     if steps_total <= 0.0:
         return None
-    deadline = t0 + const.BUILD_WIDTH_TIME_FACTOR * (t1 - t0)
-    end_idx = start
-    for k in range(start, len(closed)):
-        if int(closed[k].open_ns) <= deadline:
-            end_idx = k
-        else:
-            break
-    if end_idx < start:
-        return None
-
     max_width = const.MAX_BUILD_WIDTH_FACTOR * max(float(base_channel.width), EPS)
+    expand_until = int(t1 + tf_ns
+                       + const.BUILD_WIDTH_TIME_FACTOR * (t1 - t0))
 
     if direction == 'up':
         upper0 = level if use_anchor else base_channel.upper_at(t0, tf_ns)
         h_out = pnl.pnl_price(c1.high, p_ref, inp.leverage)
         slope = (h_out - upper0) / steps_total
         width = 0.0
-        for k in range(start, end_idx + 1):
+        for k in range(start, i1 + 1):
             candle = closed[k]
             line = upper0 + slope * ((candle.open_ns - t0) / tf_ns)
             low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
             width = max(width, line - low_p)
         width = min(ceil_width(max(width, EPS)), ceil_width(max_width))
-        return make_channel(t0, upper0, width, slope, inp)
+        channel = make_channel(t0, upper0, width, slope, inp)
+        return replace(channel, confirm_at_ns=t1,
+                       expand_until_ns=expand_until,
+                       fixed_side='lower', width_limit=max_width)
 
     lower0 = level if use_anchor else base_channel.lower_at(t0, tf_ns)
     l_out = pnl.pnl_price(c1.low, p_ref, inp.leverage)
     slope = (l_out - lower0) / steps_total
     width = 0.0
-    for k in range(start, end_idx + 1):
+    for k in range(start, i1 + 1):
         candle = closed[k]
         line = lower0 + slope * ((candle.open_ns - t0) / tf_ns)
         high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
         width = max(width, high_p - line)
     width = min(ceil_width(max(width, EPS)), ceil_width(max_width))
-    return make_channel(t0, lower0 + width, width, slope, inp)
+    channel = make_channel(t0, lower0 + width, width, slope, inp)
+    return replace(channel, confirm_at_ns=t1,
+                   expand_until_ns=expand_until,
+                   fixed_side='upper', width_limit=max_width)
+
 
 
 
@@ -731,8 +729,6 @@ def accept_channel(inp: RecalcInput, channel: Channel, closed: list[Candle],
         'channel_width': fitted.width,
         'channel_slope': fitted.slope,
     }
-    if inside < inp.min_series:
-        return None, 'min_series_not_reached', diagnostics
     stats = _overlaps(inp, fitted, closed, p_ref, tf_ns)
     raw_long, raw_short = pnl.raw_targets(
         stats.upper, stats.lower, fitted.slope, fitted.drawdown)
@@ -777,6 +773,9 @@ def _rebuild_anchor(inp: RecalcInput, channel: Channel,
 def _building_shape(inp: RecalcInput, old: Channel, building: Channel,
                    tf_ns: int) -> Optional[tuple[str, str]]:
     """Pinned building side and the expansion side."""
+    if building.fixed_side in ('lower', 'upper'):
+        return building.fixed_side, (
+            'up' if building.fixed_side == 'lower' else 'down')
     upper_old = old.upper_at(building.opened_at_ns, tf_ns)
     lower_old = old.lower_at(building.opened_at_ns, tf_ns)
     if abs(building.lower_at_open - upper_old) <= 1e-6:
@@ -793,37 +792,39 @@ def _building_shape(inp: RecalcInput, old: Channel, building: Channel,
 def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
                      closed: list[Candle], p_ref: float,
                      tf_ns: int) -> Channel:
-    """Expand building width while 3I and 3W allow.
-
-    For building tied to active, the window is computed from active c0/c1.
-    If there is no c0/c1 pair (stale/validity), only 3W remains.
-    """
+    """Expand building width in its stored post-confirmation window."""
     shape = _building_shape(inp, old, building, tf_ns)
     if shape is None:
         return building
     fixed_side, _expand_direction = shape
 
-    deadline: Optional[int] = None
-    breakout = detect_breakout(inp, closed, p_ref, tf_ns)
-    if breakout is not None and breakout['out_idx'] is not None:
-        c0 = closed[breakout['break_idx']]
-        c1 = closed[breakout['out_idx']]
-        if int(c0.open_ns) == int(building.opened_at_ns):
-            deadline = (int(c0.open_ns)
-                        + const.BUILD_WIDTH_TIME_FACTOR
-                        * (int(c1.open_ns) - int(c0.open_ns)))
+    confirm_ts = int(building.confirm_at_ns or 0)
+    expand_until = int(building.expand_until_ns or 0)
+    if confirm_ts > 0 and expand_until > 0:
+        start_ns = confirm_ts + tf_ns
+        end_ns = expand_until
+    else:
+        deadline: Optional[int] = None
+        breakout = detect_breakout(inp, closed, p_ref, tf_ns)
+        if breakout is not None and breakout['out_idx'] is not None:
+            c0 = closed[breakout['break_idx']]
+            c1 = closed[breakout['out_idx']]
+            if int(c0.open_ns) == int(building.opened_at_ns):
+                deadline = (int(c1.open_ns) + tf_ns
+                            + const.BUILD_WIDTH_TIME_FACTOR
+                            * (int(c1.open_ns) - int(c0.open_ns)))
+        start_ns = int(building.opened_at_ns)
+        end_ns = deadline or 0
 
     slope = float(building.slope)
-    if fixed_side == 'lower':
-        fixed0 = float(building.lower_at_open)
-    else:
-        fixed0 = float(building.upper_at_open)
+    fixed0 = (float(building.lower_at_open) if fixed_side == 'lower'
+              else float(building.upper_at_open))
 
     width = float(building.width)
     for candle in closed:
-        if candle.open_ns < building.opened_at_ns:
+        if candle.open_ns < start_ns:
             continue
-        if deadline is not None and candle.open_ns > deadline:
+        if end_ns and candle.open_ns > end_ns:
             break
         line = fixed0 + slope * (
             (candle.open_ns - building.opened_at_ns) / tf_ns)
@@ -834,17 +835,21 @@ def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
         else:
             width = max(width, line - low_p)
 
-    cap = const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS)
+    cap = (float(building.width_limit)
+           if building.width_limit > 0
+           else const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS))
     width = min(ceil_width(max(width, EPS)), ceil_width(cap))
     if width <= building.width + EPS:
         return building
 
-    if fixed_side == 'lower':
-        upper = fixed0 + width
-    else:
-        upper = fixed0
+    upper = fixed0 + width if fixed_side == 'lower' else fixed0
     expanded = make_channel(building.opened_at_ns, upper, width, slope, inp)
-    return replace(expanded, state=const.STATE_BUILDING)
+    return replace(expanded, state=const.STATE_BUILDING,
+                   confirm_at_ns=building.confirm_at_ns,
+                   expand_until_ns=building.expand_until_ns,
+                   fixed_side=building.fixed_side,
+                   width_limit=building.width_limit)
+
 
 
 def _advance(inp: RecalcInput, closed: list[Candle],
@@ -866,10 +871,11 @@ def _advance(inp: RecalcInput, closed: list[Candle],
     active_state = state_for(inp, channel, closed, p_ref, tf_ns)
 
     # building: first expand width, then look for its own c0/c1.
-    building = next((c for c in inp.chain
-                     if c is not None and c.state == const.STATE_BUILDING),
-                    None)
-    if building is not None and (stale or not active_state['valid']):
+    building = max(
+        (c for c in inp.chain
+         if c is not None and c.state == const.STATE_BUILDING),
+        key=lambda c: int(c.opened_at_ns), default=None)
+    if building is not None:
         expanded = _expand_building(
             inp, channel, building, closed, p_ref, tf_ns)
         building_break = detect_breakout(
@@ -961,17 +967,8 @@ def _try_breakout(inp: RecalcInput, channel: Channel, closed: list[Candle],
     building = (replace(candidate, state=const.STATE_BUILDING)
                 if candidate is not None else None)
 
-    if reason == 'min_series_not_reached':
-        gap = max(int(breakout['out_idx']) - int(breakout['break_idx']), 0)
-        confirm = max(int(inp.confirm_candles or 0),
-                      gap + int(inp.min_series)
-                      + int(inp.center_shift) + 1)
-        break_ts = closed[breakout['break_idx']].open_ns
-        pending_until = int(break_ts) + confirm * int(tf_ns)
-        last_out_ts = 0
-    else:
-        pending_until = 0
-        last_out_ts = int(breakout['out_ts'])
+    pending_until = 0
+    last_out_ts = int(breakout['out_ts'])
 
     return _result(
         inp, const.ACTION_NONE, const.STATUS_BUILDING_REFUSED, reason,
@@ -1000,6 +997,7 @@ def _regression_slope(closed: list[Candle], p_ref: float,
 def _anchored_building(inp: RecalcInput, old: Channel, tf_ns: int,
                        mode: str, direction: str) -> Optional[Channel]:
     """Find a building of the same mode tied to the old line."""
+    found: Optional[Channel] = None
     for candidate in inp.chain:
         if candidate is None or candidate.state != const.STATE_BUILDING:
             continue
@@ -1007,17 +1005,23 @@ def _anchored_building(inp: RecalcInput, old: Channel, tf_ns: int,
             continue
         upper_old = old.upper_at(candidate.opened_at_ns, tf_ns)
         lower_old = old.lower_at(candidate.opened_at_ns, tf_ns)
+        matched = False
         if direction == 'up':
-            if mode == 'outside' and abs(candidate.lower_at_open - upper_old) <= 1e-6:
-                return candidate
-            if mode == 'inside' and abs(candidate.upper_at_open - upper_old) <= 1e-6:
-                return candidate
+            matched = (
+                (mode == 'outside'
+                 and abs(candidate.lower_at_open - upper_old) <= 1e-6)
+                or (mode == 'inside'
+                    and abs(candidate.upper_at_open - upper_old) <= 1e-6))
         else:
-            if mode == 'outside' and abs(candidate.upper_at_open - lower_old) <= 1e-6:
-                return candidate
-            if mode == 'inside' and abs(candidate.lower_at_open - lower_old) <= 1e-6:
-                return candidate
-    return None
+            matched = (
+                (mode == 'outside'
+                 and abs(candidate.upper_at_open - lower_old) <= 1e-6)
+                or (mode == 'inside'
+                    and abs(candidate.lower_at_open - lower_old) <= 1e-6))
+        if matched and (found is None
+                        or candidate.opened_at_ns > found.opened_at_ns):
+            found = candidate
+    return found
 
 
 def _rebuild_event(inp: RecalcInput, old: Channel, closed: list[Candle],
@@ -1048,11 +1052,7 @@ def build_from_old_line(inp: RecalcInput, old: Channel,
                         anchor_ns: int, mode: str, direction: str,
                         building: Optional[Channel] = None
                         ) -> Optional[Channel]:
-    """New channel from the old line; width is limited by W.
-
-    For a stale/validity rebuild there is no c0/c1 pair, so the time window
-    does not apply: only the `3 * W_old` ceiling works.
-    """
+    """New channel from the old line; width is limited by W."""
     if mode not in ('inside', 'outside') or direction not in ('up', 'down'):
         return None
 
@@ -1095,7 +1095,12 @@ def build_from_old_line(inp: RecalcInput, old: Channel,
         upper = boundary + width if mode == 'outside' else boundary
     else:
         upper = boundary if mode == 'outside' else boundary + width
-    return make_channel(anchor_ns, upper, width, slope, inp)
+    channel = make_channel(anchor_ns, upper, width, slope, inp)
+    fixed = ('lower' if direction == 'up' and mode == 'outside'
+             else 'upper' if direction == 'up'
+             else 'upper' if mode == 'outside' else 'lower')
+    return replace(channel, fixed_side=fixed, width_limit=max_width)
+
 
 
 

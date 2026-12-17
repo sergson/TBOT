@@ -24,6 +24,32 @@ class AnalystStore:
 
     def __init__(self, env):
         self.env = env
+        self._ensure_channel_columns()
+
+    def _ensure_channel_columns(self) -> None:
+        """Add window metadata to an existing channels table."""
+        try:
+            if 'analyst_channels' not in self.env.list_tables():
+                return
+            with self.env.lock:
+                cols = {
+                    row[1] for row in self.env.conn.execute(
+                        'PRAGMA table_info(analyst_channels)')
+                }
+                for name, ddl in (
+                    ('confirm_at_ns', 'INTEGER DEFAULT 0'),
+                    ('expand_until_ns', 'INTEGER DEFAULT 0'),
+                    ('fixed_side', 'TEXT DEFAULT \'\''),
+                    ('width_limit', 'REAL DEFAULT 0'),
+                ):
+                    if name not in cols:
+                        self.env.conn.execute(
+                            f'ALTER TABLE analyst_channels ADD COLUMN '
+                            f'{name} {ddl}')
+                self.env.conn.commit()
+        except Exception:
+            # New DBs are created from the model with these columns.
+            pass
 
     # ------------------------------------------------------------------
     # Channels
@@ -46,6 +72,10 @@ class AnalystStore:
             normalization_generation=int(
                 row.get('normalization_generation') or 0),
             timeframe_seconds=int(row.get('timeframe_seconds') or 0),
+            confirm_at_ns=int(row.get('confirm_at_ns') or 0),
+            expand_until_ns=int(row.get('expand_until_ns') or 0),
+            fixed_side=row.get('fixed_side') or '',
+            width_limit=float(row.get('width_limit') or 0.0),
         )
 
     @staticmethod
@@ -67,6 +97,10 @@ class AnalystStore:
             'liquidation_level': channel.liquidation,
             'normalization_generation': int(
                 channel.normalization_generation),
+            'confirm_at_ns': int(channel.confirm_at_ns),
+            'expand_until_ns': int(channel.expand_until_ns),
+            'fixed_side': channel.fixed_side,
+            'width_limit': float(channel.width_limit),
             'valid': True,
             'invalid_reason': None,
         }
@@ -303,15 +337,65 @@ class AnalystStore:
 
     def upsert_building_channel(self, channel: Channel,
                                 reason: Optional[str] = None) -> None:
-        """One latest revision of a non-accepted candidate."""
+        """One row per anchor; one bootstrap candidate.
+
+        Bootstrap has no active channel yet, so it must update its single
+        candidate instead of creating a row for every new candle anchor.
+        """
         manager = self.env[self.CHANNELS]
         values = self._channel_values(
             replace(channel, state=const.STATE_BUILDING))
         values['valid'] = False
         values['invalid_reason'] = (reason or 'building_candidate')[:120]
-        # keep only the latest revision: drop the previous ones
-        manager.search([('state', '=', const.STATE_BUILDING)]).unlink()
-        manager.create([values])
+
+        if (reason or '').startswith('bootstrap'):
+            records = manager.search([
+                ('state', '=', const.STATE_BUILDING),
+                ('normalization_generation', '=',
+                 int(channel.normalization_generation)),
+                ('invalid_reason', 'like', 'bootstrap%'),
+            ], order='id ASC')
+            if records:
+                records[0].write(values)
+                if len(records) > 1:
+                    records[1:].unlink()
+                return
+
+        records = manager.search([
+            ('state', '=', const.STATE_BUILDING),
+            ('opened_at_ns', '=', int(channel.opened_at_ns)),
+            ('normalization_generation', '=', int(channel.normalization_generation)),
+        ], limit=1)
+        if records:
+            records[0].write(values)
+        else:
+            manager.create([values])
+
+    def drop_bootstrap_channels(self, generation: int) -> int:
+        """Remove the temporary bootstrap candidate once active exists."""
+        manager = self.env[self.CHANNELS]
+        rows = manager.search([
+            ('state', '=', const.STATE_BUILDING),
+            ('normalization_generation', '=', int(generation)),
+            ('invalid_reason', 'like', 'bootstrap%'),
+        ])
+        if rows:
+            n = len(rows)
+            rows.unlink()
+            return n
+        return 0
+
+    def promote_or_create_channel(self, channel: Channel) -> int:
+        """Promote the channel at this anchor, or create it once."""
+        values = self._channel_values(channel)
+        records = self.env[self.CHANNELS].search([
+            ('opened_at_ns', '=', int(channel.opened_at_ns)),
+            ('normalization_generation', '=', int(channel.normalization_generation)),
+        ], limit=1)
+        if records:
+            records[0].write(values)
+            return int(records[0].id)
+        return self.create_channel(channel)
 
     def drop_building_channels(self, generation: int) -> int:
         """Drop all non-accepted candidates."""
