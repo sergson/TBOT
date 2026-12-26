@@ -7,6 +7,8 @@
 #
 # UI helpers for the exchange_provider dropdown.
 # Grid/collector
+# v 0.6.0
+
 from dash import Input, Output, State
 
 from .registry import has_provider

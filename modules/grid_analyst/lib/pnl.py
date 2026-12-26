@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """Normalization, centrality, side targets, strategy drawdown, affinity.
 
@@ -67,6 +68,23 @@ def price_position(p_pnl: float, lower: float, width: float) -> float:
     return clamp01((p_pnl - lower) / width)
 
 
+def side_in_zone(side: str, p: float, edge_dead_zone: float,
+                 long_zone_upper: float, short_zone_lower: float) -> bool:
+    """Price position is inside the side's trading zone.
+
+    Dead zone has priority and forbids both sides.  The zone boundary
+    belongs to long, which keeps the long/short split unambiguous.
+    """
+    p = clamp01(p)
+    if p < edge_dead_zone or p > 1.0 - edge_dead_zone:
+        return False
+    if side == 'long':
+        return p <= long_zone_upper
+    if side == 'short':
+        return p > short_zone_lower
+    return False
+
+
 # ----------------------------------------------------------------------
 # §3.7 Strategy drawdown and liquidation level
 # ----------------------------------------------------------------------
@@ -108,7 +126,7 @@ def strategy_drawdown(grid_step: float, count: int,
     return max(float(grid_step) * n - float(pos_avg), 0.0)
 
 def liquidation_level(width: float, drawdown: float) -> float:
-    """`Q = W − D`."""
+    """`Q = W - D`."""
     return width - drawdown
 
 

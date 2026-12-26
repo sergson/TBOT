@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 import asyncio
 import concurrent.futures
@@ -278,9 +279,13 @@ def execution_form(current_bot_id=None):
                     value=(cfg.get('max_scale') if editing else 0) or 0,
                     min=0, step=0.1, unit="×", inline=True),
         ui_compact.input_field({"type": "execution-field", "field": "margin_buffer_ratio"},
-                    "Funds buffer",
-                    value=(cfg.get('margin_buffer_ratio') if editing else 0.05) or 0.05,
-                    min=0, max=1, step=0.01, unit="0..1", inline=True),
+                    "Funds buffer (share of balance)",
+                    value=round(float(
+                        cfg.get('margin_buffer_ratio')
+                        if editing and cfg.get('margin_buffer_ratio') is not None
+                        else 0.001), 3),
+                    min=0, max=1, step=0.001,
+                    unit="0..1 (0.001 = 0.1%)", inline=True),
         ui_compact.input_field({"type": "execution-field", "field": "breaker_invalid_order"},
                     "Max invalid orders",
                     value=(cfg.get('breaker_invalid_order') if editing else 3) or 3,
@@ -295,7 +300,7 @@ def execution_form(current_bot_id=None):
                     min=1, max=100, unit="failures", inline=True),
         ui_compact.input_field({"type": "execution-field", "field": "max_order_rows"},
                                "Order history limit",
-                               value=(cfg.get('max_order_rows') if editing else 10000) or 10000,
+                               value=(cfg.get('max_order_rows') if editing else 1000) or 1000,
                                min=100, max=100000, unit="rows", inline=True),
         ui_compact.input_field({"type": "execution-field", "field": "stats_sample_size"},
                                "Latency history limit",
@@ -515,10 +520,12 @@ def _render_account_card(config):
 
     unit_vol = snap.get('_unit_volume') or 1.0
     unit_mode = snap.get('_unit_volume_mode') or 'quote'
-    buff_ratio = snap.get('_margin_buffer_ratio') or 0.05
+    buff_ratio = snap.get('_margin_buffer_ratio')
+    buff_ratio = 0.001 if buff_ratio is None else float(buff_ratio)
 
     q_snap = snap.get(quote) or {}
     b_snap = snap.get(base) or {}
+    total_quote = float(q_snap.get('total') or 0.0)
 
     lines = [f"{quote}: free={q_snap.get('free', 0.0):.4f}"]
     if b_snap:
@@ -526,11 +533,16 @@ def _render_account_card(config):
 
     if unit_mode == 'quote':
         unit_vol_quote = float(unit_vol)
-        margin_buffer = buff_ratio * unit_vol_quote
         lines.append(f"unit_vol={unit_vol_quote:.4f} {quote}")
-        lines.append(f"buffer={margin_buffer:.4f} {quote}")
     else:
         lines.append(f"unit_vol={float(unit_vol):.8f} {base} (base)")
+    if total_quote > 0.0:
+        buffer_quote = total_quote * buff_ratio
+        lines.append(
+            f"buffer={buff_ratio * 100:.3f}% of balance "
+            f"({buffer_quote:.4f} {quote})")
+    else:
+        lines.append(f"buffer={buff_ratio * 100:.3f}% of balance")
 
     at_ns = int(snap.get('_at_ns') or 0)
     age_s = max(0, (_now_ns() - at_ns) // 1_000_000_000) if at_ns else 0
@@ -784,17 +796,19 @@ class ExecutionTypeMeta:
             config['max_scale'] = max(0.0, float(config.get('max_scale') or 0))
         except (TypeError, ValueError):
             config['max_scale'] = 0.0
+        raw_buffer = config.get('margin_buffer_ratio')
+        if raw_buffer is None:
+            raw_buffer = 0.001
         try:
-            config['margin_buffer_ratio'] = max(
-                0.0, min(1.0,
-                         float(config.get('margin_buffer_ratio') or 0.05)))
+            config['margin_buffer_ratio'] = round(
+                max(0.0, min(1.0, float(raw_buffer))), 3)
         except (TypeError, ValueError):
-            config['margin_buffer_ratio'] = 0.05
+            config['margin_buffer_ratio'] = 0.001
         try:
             config['max_order_rows'] = max(
-                100, int(config.get('max_order_rows') or 10000))
+                100, int(config.get('max_order_rows') or 1000))
         except (TypeError, ValueError):
-            config['max_order_rows'] = 10000
+            config['max_order_rows'] = 1000
         try:
             config['stats_sample_size'] = max(
                 100, int(config.get('stats_sample_size') or 500))

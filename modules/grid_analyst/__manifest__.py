@@ -1,7 +1,7 @@
 # modules/grid_analyst/__manifest__.py
 {
     "name": "Grid Analyst",
-    "version": "0.5.9.1",
+    "version": "0.6.0",
     "description": "Calculation layer: a chain of trading channels in PNL and parameter sets for grid.",
     "author": "sergson",
     "license": "GPL-3.0",

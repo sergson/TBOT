@@ -2,6 +2,7 @@
 # Copyright (c) 2026 sergson (https://github.com/sergson)
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
+# v 0.6.0
 
 from core.database import (
     Model, Char, Integer, Float, Boolean, Selection,
@@ -22,7 +23,7 @@ FEEDBACK_BATCH_LIMIT = 10
 
 # --- cleanup / retention ---
 CLEANUP_INTERVAL_NS = 60 * 1_000_000_000
-DEFAULT_MAX_ORDER_ROWS = 10000
+DEFAULT_MAX_ORDER_ROWS = 1000
 TERMINAL_RETENTION_SEC = 24 * 3600
 
 PRICE_TIERS = [
@@ -166,6 +167,8 @@ class ExecutionBot(BaseBot):
         self.flush_task = None
         self.feedback_handle = None
         self.feedback_capabilities = None
+        self._position_policy = {}
+        self._last_state_publish_ns = 0
         self.ui_event_counter = 0
         self.feedback_task = None
         self.latency_task = None
@@ -265,6 +268,9 @@ class ExecutionBot(BaseBot):
             "execution_stats": {
                 "keywords": ["execution_stats", "latency", "fills"],
                 "getter": self._get_execution_stats, "setter": None},
+            "position_policy": {
+                "keywords": ["position_policy", "position_control"],
+                "getter": None, "setter": self._set_position_policy},
             "active_signals": {
                 "keywords": ["active_signals", "execution_active"],
                 "getter": self._get_active_signals, "setter": None},
@@ -421,38 +427,17 @@ class ExecutionBot(BaseBot):
             'signal_retry': int(getattr(row, 'signal_retry', 0) or 0),
         }
 
-    async def _build_feedback_payload_async(self, row) -> dict:
-        """Build the feedback payload, correcting reduce-only fills
-        against the actual exchange position.
-
-        Binance reports a reduce-only order as fully 'filled' even when
-        the real position was smaller than amount_placed (the excess
-        cannot be opened). In that case `order.filled` overstates the
-        true closed volume, and the feedback formula
-            real_vol_rate = signal_vol_rate * amount_filled / amount_requested
-        under-reports the close to the grid. Grid then keeps the -2 signal
-        alive waiting for a remainder that no longer exists.
-        """
-        payload = self._build_feedback_payload(row)
-        if DRY_RUN:
-            return payload
-        if not row.reduce_only or row.exchange_state != 'filled':
-            return payload
+    async def _net_position_for_symbol(self, symbol):
         if not self.order_manager:
-            return payload
-
+            return None
         try:
-            positions = await self.order_manager.fetch_positions([row.symbol])
+            positions = await self.order_manager.fetch_positions([symbol])
         except Exception as e:
             self.logger.warning(
-                f"feedback position probe for order {row.id}: {e}")
-            return payload
-
+                f"net position probe failed for {symbol}: {e}")
+            return None
         if positions is None:
-            self.logger.warning(
-                f"feedback position probe for order {row.id}: "
-                f"returned None — keep payload as is")
-            return payload
+            return None
 
         net = 0.0
         nonzero = 0
@@ -470,15 +455,48 @@ class ExecutionBot(BaseBot):
                         signed = abs(c)
             except (TypeError, ValueError):
                 continue
-
             if abs(signed) > 1e-12:
                 nonzero += 1
             net += signed
 
         if nonzero > 1:
             self.logger.warning(
-                f"feedback order {row.id}: multiple non-zero positions — "
-                f"ambiguous, keep payload as is")
+                f"net position probe ambiguous for {symbol}: "
+                f"{nonzero} non-zero positions")
+            return None
+        return net
+
+    async def _build_feedback_payload_async(self, row) -> dict:
+        """Build the feedback payload, correcting reduce-only fills
+        against the actual exchange position.
+
+        Binance reports a reduce-only order as fully 'filled' even when
+        the real position was smaller than amount_placed (the excess
+        cannot be opened). In that case `order.filled` overstates the
+        true closed volume, and the feedback formula
+            real_vol_rate = signal_vol_rate * amount_filled / amount_requested
+        under-reports the close to the grid. Grid then keeps the -2 signal
+        alive waiting for a remainder that no longer exists.
+        """
+        payload = self._build_feedback_payload(row)
+        if DRY_RUN:
+            return payload
+        if not row.reduce_only:
+            return payload
+        if row.exchange_state not in ('filled', 'partial', 'rejected',
+                                      'canceled', 'expired'):
+            return payload
+        if (row.exchange_state != 'filled'
+                and row.signal_number not in (-1, -2)):
+            return payload
+        if not self.order_manager:
+            return payload
+
+        net = await self._net_position_for_symbol(row.symbol)
+        if net is None:
+            self.logger.warning(
+                f"feedback order {row.id}: position probe unavailable "
+                f"or ambiguous — keep payload as is")
             return payload
 
         if abs(net) < 1e-9:
@@ -552,6 +570,163 @@ class ExecutionBot(BaseBot):
             self.logger.error(
                 f"Finalize failed pos={pos} sig={sig}: {e}", exc_info=True)
 
+    def _public_pause_reason(self) -> str:
+        if not self.paused:
+            return 'none'
+        return {
+            'funds': 'insufficient_funds',
+            'auth': 'auth_err',
+            'network': 'network_err',
+            'invalid_order': 'invalid_order',
+            'invalid_order_persistent': 'invalid_order',
+            'collector_unavailable': 'network_err',
+        }.get(self.paused_reason, self.paused_reason or 'unknown')
+
+    def _can_reduce_only(self) -> bool:
+        if not self.paused:
+            return True
+        return self.paused_reason == 'funds'
+
+    def _effective_leverage(self) -> float:
+        try:
+            leverage = float(
+                getattr(self.order_manager, 'leverage', 0)
+                or self.config.get('leverage') or 1.0)
+        except (TypeError, ValueError):
+            leverage = 1.0
+        return leverage if leverage > 0 else 1.0
+
+    async def _calc_total_quantums(self) -> int:
+        if not self.order_manager:
+            return 0
+        price = None
+        if self.price_buffer:
+            _ts, bid, ask, _tbot = self.price_buffer[-1]
+            try:
+                if bid and ask:
+                    price = (float(bid) + float(ask)) / 2.0
+                elif bid:
+                    price = float(bid)
+                elif ask:
+                    price = float(ask)
+            except (TypeError, ValueError):
+                price = None
+        if not price or price <= 0:
+            try:
+                if self.broker_handle:
+                    price = await self.broker_handle.get(
+                        "get_latest_price",
+                        exchange=self.config.get('exchange'),
+                        market_type=self.config.get('market_type'),
+                        symbol=self.config.get('symbol'))
+                if price is not None:
+                    price = float(price)
+            except Exception:
+                price = None
+        if not price or price <= 0:
+            return 0
+        try:
+            _base, quote = self._split_symbol(
+                self.config.get('symbol', 'BTC/USDT'))
+            bal = await self.order_manager.fetch_balance(quote)
+            total = bal.get('total')
+            if total is None:
+                total = (float(bal.get('free') or 0.0)
+                         + float(bal.get('used') or 0.0))
+            balance = float(total or 0.0)
+        except Exception as e:
+            self.logger.debug(f"total quantums balance error: {e}")
+            return 0
+        if balance <= 0.0:
+            return 0
+        try:
+            unit_vol = float(self.config.get('unit_volume', 1.0) or 1.0)
+        except (TypeError, ValueError):
+            unit_vol = 1.0
+        mode = self.config.get('unit_volume_mode', 'quote')
+        unit_quote = unit_vol if mode == 'quote' else unit_vol * price
+        leverage = self._effective_leverage()
+        if leverage <= 0 or unit_quote <= 0:
+            return 0
+        margin_per_quantum = unit_quote / leverage
+        if margin_per_quantum <= 0:
+            return 0
+        raw_total = max(0, int(balance / margin_per_quantum))
+        raw_buffer = self.config.get('margin_buffer_ratio')
+        if raw_buffer is None:
+            raw_buffer = 0.001
+        try:
+            buffer_ratio = float(raw_buffer)
+        except (TypeError, ValueError):
+            buffer_ratio = 0.001
+        buffer_ratio = max(0.0, min(1.0, buffer_ratio))
+        return max(0, int(raw_total * (1.0 - buffer_ratio)))
+
+
+    async def _build_execution_state_payload(self) -> dict:
+        return {
+            'execution_bot_id': self.bot_id,
+            'execution_paused': bool(self.paused),
+            'pause_reason': self._public_pause_reason(),
+            'can_reduce_only': self._can_reduce_only(),
+            'since_ns': int(self.paused_since_ns or 0),
+            'state_at_ns': self.get_time_ns(),
+            'q_total': await self._calc_total_quantums(),
+            'leverage': self._effective_leverage(),
+        }
+
+    async def _publish_execution_state(self) -> bool:
+        if not self.feedback_handle:
+            return False
+        if 'record_execution_state' not in (self.feedback_capabilities or {}):
+            return False
+        try:
+            payload = await self._build_execution_state_payload()
+            await self.feedback_handle.set(
+                'record_execution_state', payload)
+            self._last_state_publish_ns = self.get_time_ns()
+            return True
+        except Exception as e:
+            self.logger.warning(f"publish execution state failed: {e}")
+            return False
+
+    async def _set_position_policy(self, data) -> bool:
+        if not isinstance(data, dict):
+            return False
+        self._position_policy = dict(data)
+        position_id = data.get('position_id')
+        frozen = bool(data.get('averaging_frozen'))
+        limit = data.get('effective_max_averaging_count')
+        try:
+            limit = int(limit) if limit is not None else None
+        except (TypeError, ValueError):
+            limit = None
+        cancel_numbers = set()
+        for n in data.get('cancel_signal_numbers') or []:
+            try:
+                cancel_numbers.add(int(n))
+            except (TypeError, ValueError):
+                continue
+        for _key, mgr in list(self.active_managers.items()):
+            plan = getattr(mgr, 'plan', None) or {}
+            if position_id and plan.get('position_id') != position_id:
+                continue
+            try:
+                sig = int(plan.get('signal_number'))
+            except (TypeError, ValueError):
+                continue
+            if sig <= 0:
+                continue
+            if (frozen or sig in cancel_numbers
+                    or (limit is not None and sig > limit)):
+                try:
+                    await self._safe_finalize(mgr)
+                except Exception as e:
+                    self.logger.warning(
+                        f"position policy finalize pos={position_id} "
+                        f"sig={sig}: {e}")
+        return True
+
     # ---------- breaker / paused (unchanged) ----------
 
     async def _register_breaker_failure(self, reason: str):
@@ -617,6 +792,12 @@ class ExecutionBot(BaseBot):
         self.logger.error(f"BREAKER: entering PAUSED (reason={reason})")
         self._bump_ui_event()
         managers = list(self.active_managers.values())
+        if reason == 'funds':
+            managers = [
+                m for m in managers
+                if int((getattr(m, 'plan', None) or {}).get(
+                    'signal_number') or 0) >= 0
+            ]
         if managers:
             self._stopping = True
             try:
@@ -630,6 +811,7 @@ class ExecutionBot(BaseBot):
                     f"BREAKER: {len(managers)} managers did not finalize in 5s")
             finally:
                 self._stopping = False
+        await self._publish_execution_state()
 
     async def _can_unpause(self) -> bool:
         reason = self.paused_reason
@@ -673,6 +855,7 @@ class ExecutionBot(BaseBot):
             await self._reconcile_orders()
         except Exception as e:
             self.logger.warning(f"Post-unpause reconcile failed: {e}")
+        await self._publish_execution_state()
 
     def _on_order_success(self):
         if self._session_invalid_order_count:
@@ -949,6 +1132,60 @@ class ExecutionBot(BaseBot):
                 await self._send_feedback_for_row(r)
             except Exception as e:
                 self.logger.error(f"Reconcile feedback {r.id}: {e}")
+        await self._reconcile_flat_closes()
+
+    async def _reconcile_flat_closes(self):
+        if DRY_RUN or not self.order_manager:
+            return
+        rows = self.env['execution.order'].search([
+            ('signal_number', 'in', [-1, -2]),
+            ('reduce_only', '=', True),
+            ('exchange_state', 'in',
+             ['partial', 'rejected', 'canceled', 'expired']),
+            ('feedback_state', '=', 'sent'),
+        ], order='id DESC', limit=50)
+        if not rows:
+            return
+        latest = {}
+        for r in rows:
+            if any(key[0] == r.position_id
+                   for key in self.active_managers):
+                continue
+            latest.setdefault(r.position_id, r)
+        if not latest:
+            return
+        by_symbol = {}
+        for r in latest.values():
+            symbol = r.symbol or self.config.get('symbol') or ''
+            if symbol:
+                by_symbol.setdefault(symbol, []).append(r)
+        now = self.get_time_ns()
+        for symbol, group in by_symbol.items():
+            net = await self._net_position_for_symbol(symbol)
+            if net is None or abs(net) > 1e-9:
+                continue
+            for r in group:
+                req = float(r.amount_requested or 0.0)
+                if req <= 0:
+                    continue
+                r.write({
+                    'exchange_state': 'filled',
+                    'reject_reason':
+                        'forced_complete_after_external_flat',
+                    'amount_filled': req,
+                    'avg_fill_price': (r.avg_fill_price
+                                       or r.price_requested or 0.0),
+                    'last_sync_ns': now,
+                })
+                try:
+                    await self._send_feedback_for_row(r)
+                    self.logger.warning(
+                        f"Reconciler: pos={r.position_id} "
+                        f"sig={r.signal_number} exchange flat — "
+                        f"sent full close feedback")
+                except Exception as e:
+                    self.logger.error(
+                        f"Flat-close feedback failed for {r.id}: {e}")
 
     async def _reconcile_row(self, row):
         if DRY_RUN:
@@ -1044,8 +1281,7 @@ class ExecutionBot(BaseBot):
             await asyncio.sleep(0.2)
         return False
 
-    @staticmethod
-    def _decide_on_signal(pos, sig_num, sig_ts, sig_retry, last_row):
+    def _decide_on_signal(self, pos, sig_num, sig_ts, sig_retry, last_row):
         if not last_row:
             return 'new'
         r = last_row
@@ -1055,6 +1291,9 @@ class ExecutionBot(BaseBot):
         if sig_ts == r_ts and sig_retry > r_retry:
             if st in ('rejected', 'expired', 'canceled', 'not_found',
                       'not_sent'):
+                return 'new'
+            if (sig_num == self._panic_signal_number
+                    and st in ('filled', 'partial', 'open')):
                 return 'new'
             return 'skip'
         if sig_ts < r_ts:
@@ -1070,6 +1309,7 @@ class ExecutionBot(BaseBot):
                 return 'rebuild'
             return 'new'
         return 'skip'
+
 
     async def _rebuild_pair(self, old_row, new_sig_ts):
         pos = old_row.position_id
@@ -1196,8 +1436,9 @@ class ExecutionBot(BaseBot):
                 self.config.get('unit_volume', 1.0) or 1.0)
             snapshot['_unit_volume_mode'] = self.config.get(
                 'unit_volume_mode', 'quote')
-            snapshot['_margin_buffer_ratio'] = float(
-                self.config.get('margin_buffer_ratio', 0.05) or 0.05)
+            buf_raw = self.config.get('margin_buffer_ratio')
+            snapshot['_margin_buffer_ratio'] = (
+                0.001 if buf_raw is None else float(buf_raw))
             try:
                 update_bot_config(self.bot_id,
                                   {'balance_snapshot': snapshot})
@@ -1368,7 +1609,9 @@ class ExecutionBot(BaseBot):
 
         feedback_id = self.config.get('feedback_bot_id') or source_id
         await self.setup_exchange(feedback_id, {
-            "record_execution": ["grid_fill", "execution", "fill_order"]})
+            "record_execution": ["grid_fill", "execution", "fill_order"],
+            "record_execution_state": ["record_execution_state",
+                                       "execution_state"]})
         self.feedback_handle = self.get_exchange(feedback_id)
         caps = await self._get_target_capabilities(feedback_id)
         if caps is None:
@@ -1585,6 +1828,11 @@ class ExecutionBot(BaseBot):
         last_cleanup_ns = 0
         while self.running:
             try:
+                now_ns = self.get_time_ns()
+                if (now_ns - self._last_state_publish_ns
+                        >= 5_000_000_000):
+                    self._last_state_publish_ns = now_ns
+                    await self._publish_execution_state()
                 if self.config_dirty:
                     self.config = get_bot_config(self.bot_id)
                     self.poll_interval = self._calc_poll_interval()
@@ -1619,7 +1867,10 @@ class ExecutionBot(BaseBot):
                     continue
                 is_panic_pre = (isinstance(sig_num, int)
                                 and sig_num == self._panic_signal_number)
-                if self.paused and not is_panic_pre:
+                is_reduce_only = (isinstance(sig_num, int)
+                                  and sig_num < 0)
+                if (self.paused and not is_panic_pre
+                        and not (is_reduce_only and self._can_reduce_only())):
                     now = self.get_time_ns()
                     if (now - self._last_paused_log_ns) > 60 * 10**9:
                         self.logger.info(
@@ -1754,6 +2005,17 @@ class ExecutionBot(BaseBot):
                         continue
                 if sig_num == 0 and position_id in self.blocked_positions:
                     self.blocked_positions.discard(position_id)
+                policy = getattr(self, '_position_policy', None) or {}
+                if (isinstance(sig_num, int) and sig_num > 0
+                        and policy.get('position_id') == position_id):
+                    if policy.get('averaging_frozen'):
+                        continue
+                    limit = policy.get('effective_max_averaging_count')
+                    try:
+                        if limit is not None and sig_num > int(limit):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 key = (position_id, sig_num)
                 if key in self.active_managers:
                     self.logger.debug(

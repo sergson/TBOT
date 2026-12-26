@@ -2,6 +2,7 @@
 """
 T.B.O.T project color palette.
 Use these constants instead of string literals for consistency and easy theme switching.
+v 0.6.0
 """
 
 # === Primary (saturated) ===

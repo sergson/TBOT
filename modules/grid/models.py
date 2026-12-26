@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 import asyncio
 import json
@@ -210,7 +211,16 @@ class GridBot(BaseBot):
         increment = max(0, min(increment, cap))
         self.config['max_averaging_count_initial'] = initial
         self.config['smart_averaging_increment'] = increment
-        self.config['max_averaging_count'] = min(initial + increment, cap)
+        configured = min(initial + increment, cap)
+        budget = getattr(self, '_averaging_budget_limit', None)
+        if budget is not None:
+            try:
+                budget = max(0, int(budget))
+            except (TypeError, ValueError):
+                budget = None
+        if budget is not None:
+            configured = min(configured, budget)
+        self.config['max_averaging_count'] = configured
 
         smart = self.config.get('smart_averaging_count', 0)
         try:
@@ -237,6 +247,12 @@ class GridBot(BaseBot):
         self._analyst_bound_id = None
         self._analyst_retry_at_ns = 0
         self._analyst_status = None
+        self._execution_state = None
+        self._execution_state_at_ns = 0
+        self._execution_handle = None
+        self._execution_bound_id = None
+        self._averaging_budget_limit = None
+        self._averaging_frozen = False
 
         self._truncate_max_count()
 
@@ -284,6 +300,11 @@ class GridBot(BaseBot):
                 "keywords": ["grid_fill", "execution", "fill_order"],
                 "getter": None,
                 "setter": self._set_execution_result,
+            },
+            "record_execution_state": {
+                "keywords": ["record_execution_state", "execution_state"],
+                "getter": None,
+                "setter": self._set_execution_state,
             },
             "get_position_id": {
                 "keywords": ["position_id"],
@@ -379,20 +400,29 @@ class GridBot(BaseBot):
             fb_position_id = self._position_id
 
         # Panic close
+        exchange_state = data.get('exchange_state')
         if signal_number == PANIC_SIGNAL_NUMBER:
             if self._force_reset_pending:
-                self.logger.warning(
-                    "force_reset_position: execution confirmed panic close — "
-                    "resetting locally")
-                self._force_reset_pending = False
-                await self._close_position()
-                self._need_new_position = True
+                if (exchange_state == 'filled'
+                        or data.get('reject_reason') == 'position_already_flat'):
+                    self.logger.warning(
+                        "force_reset_position: execution confirmed panic close "
+                        "- resetting locally")
+                    self._force_reset_pending = False
+                    self._force_reset_deadline_ns = 0
+                    await self._close_position()
+                    self._need_new_position = True
+                else:
+                    self.logger.warning(
+                        "force_reset_position: panic not confirmed "
+                        f"(state={exchange_state!r}, "
+                        f"reason={data.get('reject_reason')!r}) - "
+                        "position kept, waiting for retry")
             else:
                 self.logger.info(
                     "force_reset_position: late feedback for panic ignored")
             return
 
-        exchange_state = data.get('exchange_state')
         signal_smart_fb = bool(data.get('signal_smart', False))
 
         # Strict search. Patch: removed ('real_flag','=',False) — this allows
@@ -547,22 +577,10 @@ class GridBot(BaseBot):
                     await self._close_position()
                     self._need_new_position = True
                 else:
-                    last_exec = self._get_last_executed()
-                    if last_exec is not None:
-                        timeout_sec = self.config.get(
-                            'execution_timeout_sec', 0)
-                        if timeout_sec > 0:
-                            self.logger.error(
-                                f"Signal #{signal_number}: stale averaging "
-                                f"on live position (two-bot) — panic close")
-                            await self.force_reset_position()
-                        else:
-                            self.logger.warning(
-                                f"Signal #{signal_number}: stale averaging "
-                                f"on live position (single-bot) — closing "
-                                f"locally")
-                            await self._close_position()
-                            self._need_new_position = True
+                    self.logger.warning(
+                        f"Signal #{signal_number}: terminal reject "
+                        f"({reject_reason}) - averaging cancelled; "
+                        "position kept")
                 return
 
             # Retryable zero-fill — increment, give up at MAX.
@@ -1565,7 +1583,8 @@ class GridBot(BaseBot):
         # D8: retry-limit — do not recreate a signal that has already exhausted
 		# its retry attempts. Otherwise, averaging-#3 with retry=MAX would be reactivated.
         if record and not record[0].real_flag:
-            if (record[0].signal_retry or 0) >= MAX_SIGNAL_RETRIES:
+            if (signal_number != PANIC_SIGNAL_NUMBER
+                    and (record[0].signal_retry or 0) >= MAX_SIGNAL_RETRIES):
                 self.logger.warning(
                     f"_create_signal: refusing sig={signal_number} — "
                     f"retry limit {MAX_SIGNAL_RETRIES} reached")
@@ -2662,6 +2681,10 @@ class GridBot(BaseBot):
             'current_position_id': new_id,
             'smart_averaging_increment': 0,
         })
+        self._clear_analyst_position_state()
+        self._averaging_budget_limit = None
+        self._averaging_frozen = False
+        self._truncate_max_count()
 
 
     async def _ensure_clean_levels_table(self):
@@ -2751,6 +2774,10 @@ class GridBot(BaseBot):
         its parameters. If there is no allowed side — do not create an entry.
         Without an analyst — the previous behavior based on the last two prices.
         """
+        if isinstance(self._execution_state, dict) and self._execution_state.get(
+                'execution_paused'):
+            self._analyst_status = 'execution_paused'
+            return None
         if self.config.get('analyst_bot_id'):
             payload = await self._fetch_analyst_payload()
             if payload is None:
@@ -2762,6 +2789,9 @@ class GridBot(BaseBot):
                 return None
             side, side_payload = choice
             await self._apply_analyst_side(payload, side, side_payload)
+            state = self._analyst_position_state()
+            if self._remember_analyst_channel(payload, state):
+                self._save_analyst_position_state(state)
             self._analyst_status = f'entry_{side}'
             return side
 
@@ -2930,12 +2960,274 @@ class GridBot(BaseBot):
             'applied_at_ns': int(self.get_time_ns()),
             'generation': payload.get('generation'),
             'channel_id': payload.get('channel_id'),
+            'channel_slope': payload.get('channel_slope'),
             'side': side,
             'values': values,
             'status': 'applied',
         }
         self.config['analyst_applied'] = marker
         update_bot_config(self.bot_id, {'analyst_applied': marker})
+
+    def _analyst_close_steps(self) -> int:
+        try:
+            n = int(self.config.get('analyst_close_steps') or 10)
+        except (TypeError, ValueError):
+            n = 10
+        return max(1, min(1000, n))
+
+    def _analyst_position_state(self) -> dict:
+        state = self.config.get('analyst_position_state')
+        if (not isinstance(state, dict)
+                or str(state.get('position_id')) != str(self._position_id)):
+            state = {'position_id': self._position_id, 'channels': []}
+        state.setdefault('channels', [])
+        state.setdefault('close_mode', 'none')
+        state.setdefault('close_start', 0.0)
+        state.setdefault('close_step', 0.0)
+        state.setdefault('steps_done', 0)
+        self.config['analyst_position_state'] = state
+        return state
+
+    def _save_analyst_position_state(self, state: dict) -> None:
+        state['position_id'] = self._position_id
+        self.config['analyst_position_state'] = state
+        update_bot_config(
+            self.bot_id, {'analyst_position_state': state})
+
+    def _clear_analyst_position_state(self) -> None:
+        if self.config.get('analyst_position_state') is None:
+            return
+        self.config['analyst_position_state'] = None
+        update_bot_config(
+            self.bot_id, {'analyst_position_state': None})
+
+    def _remember_analyst_channel(self, payload: dict,
+                                  state: dict) -> bool:
+        cid = payload.get('channel_id')
+        if cid is None:
+            return False
+        channels = state['channels']
+        if (not channels
+                or int(channels[-1].get('id') or 0) != int(cid)):
+            channels.append({
+                'id': int(cid),
+                'slope': payload.get('channel_slope'),
+            })
+            return True
+        return False
+
+    @staticmethod
+    def _reset_analyst_step(state: dict) -> None:
+        state['close_mode'] = 'none'
+        state['close_start'] = 0.0
+        state['close_step'] = 0.0
+        state['steps_done'] = 0
+
+    @staticmethod
+    def _analyst_slope_opposite(side: str, slope) -> bool:
+        if slope is None:
+            return False
+        return slope < 0.0 if side == 'long' else slope > 0.0
+
+    def _configured_max_averaging_count(self) -> int:
+        initial = self.config.get('max_averaging_count_initial')
+        if initial is None:
+            initial = self.config.get('max_averaging_count', 1)
+        try:
+            initial = int(initial)
+        except (TypeError, ValueError):
+            initial = 1
+        initial = max(1, min(initial, self.MAX_AVERAGING_HARD_CAP))
+        try:
+            increment = int(
+                self.config.get('smart_averaging_increment') or 0)
+        except (TypeError, ValueError):
+            increment = 0
+        increment = max(0, min(increment, self.MAX_AVERAGING_HARD_CAP))
+        return min(initial + increment, self.MAX_AVERAGING_HARD_CAP)
+
+    def _executed_averaging_levels(self) -> int:
+        recs = self.env['levels.signals'].search([
+            ('position_id', '=', self._position_id),
+            ('signal_number', '>', 0),
+            ('real_flag', '=', True),
+        ])
+        return len({int(r.signal_number) for r in recs})
+
+    def _pending_averaging_records(self):
+        return self.env['levels.signals'].search([
+            ('position_id', '=', self._position_id),
+            ('signal_number', '>', 0),
+            ('real_flag', '=', False),
+        ])
+
+    def _calc_execution_averaging_budget(self):
+        state = self._execution_state
+        if not isinstance(state, dict):
+            return None
+        last = self._get_last_executed()
+        if last is None:
+            return None
+        a = self._executed_averaging_levels()
+        if state.get('execution_paused'):
+            if state.get('pause_reason') == 'insufficient_funds':
+                self._averaging_frozen = True
+            return a
+        if self._averaging_frozen:
+            return a
+        q_raw = state.get('q_total')
+        if q_raw is None:
+            return a
+        try:
+            q_total = int(q_raw)
+        except (TypeError, ValueError):
+            return a
+        if q_total <= 0:
+            return a
+        _avg, p_raw = self._get_effective_avg_vol(last)
+        try:
+            p = float(p_raw or 0.0)
+        except (TypeError, ValueError):
+            p = 0.0
+        if p <= 0.0:
+            return a
+        try:
+            liq_pnl = float(self.config.get('liquidation_pnl') or 0.0)
+        except (TypeError, ValueError):
+            liq_pnl = 0.0
+        if liq_pnl < 0.0:
+            liq_pnl = 0.0
+        try:
+            grid_leverage = float(self.config.get('leverage') or 0.0)
+        except (TypeError, ValueError):
+            grid_leverage = 0.0
+        try:
+            exec_leverage = float(state.get('leverage') or 0.0)
+        except (TypeError, ValueError):
+            exec_leverage = 0.0
+        if grid_leverage > 0.0 and exec_leverage > 0.0:
+            if abs(grid_leverage - exec_leverage) > 1e-9:
+                q_total = int(q_total * grid_leverage / exec_leverage)
+        if q_total <= 0:
+            return a
+        r = 1.3 * liq_pnl / 100.0
+        if r < 0.0:
+            r = 0.0
+        configured = self._configured_max_averaging_count()
+        sequence = get_volume_sequence(
+            self.config.get('averaging_strategy', 'equal'),
+            configured, entry_vol=1.0)
+        added = 0.0
+        k = 0
+        for volume in sequence[a:configured]:
+            candidate_total = p + added + float(volume)
+            if candidate_total * (1.0 + r) <= q_total + 1e-9:
+                added += float(volume)
+                k += 1
+            else:
+                break
+        return a + k
+
+
+    def _cancel_pending_averaging(self, limit: int,
+                                  cancel_all: bool = False):
+        numbers = []
+        for rec in self._pending_averaging_records():
+            try:
+                number = int(rec.signal_number)
+            except (TypeError, ValueError):
+                continue
+            if not cancel_all and number <= int(limit):
+                continue
+            numbers.append(number)
+            if rec.signal_flag:
+                rec.write({'signal_flag': False})
+        return sorted(set(numbers))
+
+    async def _ensure_execution_handle(self, execution_id) -> bool:
+        try:
+            eid = int(execution_id)
+        except (TypeError, ValueError):
+            return False
+        if (self._execution_handle is not None
+                and self._execution_bound_id == eid):
+            return True
+        if self._execution_bound_id is not None:
+            self.dynamics.pop(self._execution_bound_id, None)
+        self._execution_handle = None
+        self._execution_bound_id = None
+        try:
+            await self.setup_exchange(eid, {
+                "position_policy": ["position_policy",
+                                    "position_control"],
+            })
+            self._execution_handle = self.get_exchange(eid)
+            self._execution_bound_id = eid
+            return self._execution_handle is not None
+        except Exception as e:
+            self.logger.warning(
+                f"execution #{eid} policy channel unavailable: {e}")
+            return False
+
+    async def _send_execution_policy(self, reason: str,
+                                     cancel_numbers) -> None:
+        if self._execution_handle is None:
+            return
+        payload = {
+            'position_id': self._position_id,
+            'effective_max_averaging_count':
+                int(self._get_max_averaging_count()),
+            'averaging_frozen': bool(self._averaging_frozen),
+            'cancel_averaging': bool(cancel_numbers),
+            'cancel_signal_numbers': list(cancel_numbers or []),
+            'reason': reason,
+            'policy_at_ns': self.get_time_ns(),
+        }
+        try:
+            await self._execution_handle.set('position_policy', payload)
+        except Exception as e:
+            self.logger.warning(
+                f"execution position policy failed: {e}")
+
+    async def _refresh_execution_budget(self) -> None:
+        state = self._execution_state
+        if not isinstance(state, dict):
+            return
+        paused = bool(state.get('execution_paused'))
+        reason = state.get('pause_reason')
+        if paused and reason == 'insufficient_funds':
+            self._averaging_frozen = True
+        limit = self._calc_execution_averaging_budget()
+        if limit is None:
+            await self._send_execution_policy(
+                'paused' if paused else 'budget_cap', [])
+            return
+        self._averaging_budget_limit = int(limit)
+        self._truncate_max_count()
+        cancel_all = paused or self._averaging_frozen
+        cancel_numbers = self._cancel_pending_averaging(
+            limit, cancel_all=cancel_all)
+        await self._send_execution_policy(
+            reason or ('paused' if paused else 'budget_cap'),
+            cancel_numbers)
+
+    async def _set_execution_state(self, data) -> bool:
+        if not isinstance(data, dict):
+            return False
+        self._execution_state = data
+        try:
+            self._execution_state_at_ns = int(
+                data.get('state_at_ns') or 0)
+        except (TypeError, ValueError):
+            self._execution_state_at_ns = 0
+        execution_id = data.get('execution_bot_id')
+        if execution_id:
+            await self._ensure_execution_handle(execution_id)
+        if (data.get('execution_paused')
+                and data.get('pause_reason') == 'insufficient_funds'):
+            self._averaging_frozen = True
+        await self._refresh_execution_budget()
+        return True
 
     async def _apply_analyst_parameters(self):
         if not self.config.get('analyst_bot_id'):
@@ -2944,16 +3236,8 @@ class GridBot(BaseBot):
         payload = await self._fetch_analyst_payload()
         if payload is None:
             return
-        try:
-            recalc = int(payload.get('recalculated_at_ns') or 0)
-        except (TypeError, ValueError):
-            self._analyst_status = 'no_data'
-            return
-        applied = self._analyst_applied()
-        if recalc <= int(applied.get('recalculated_at_ns') or 0):
-            self._analyst_status = 'unchanged'
-            return
 
+        # A pending execution is a hard stop: levels are not changed.
         unfinished = self.env['levels.signals'].search([
             ('position_id', '=', self._position_id),
             ('signal_flag', '=', True),
@@ -2970,19 +3254,112 @@ class GridBot(BaseBot):
         if not entry:
             self._analyst_status = 'no_orientation'
             return
-        side = ('long' if entry[0].signal_direction == 'buy'
-                else 'short')
+        side = ('long' if entry[0].signal_direction == 'buy' else 'short')
         side_payload = payload.get(side) or {}
-        if not side_payload.get('allowed'):
-            self._analyst_status = 'not_allowed'
-            return
 
-        patch = await self._apply_analyst_side(payload, side, side_payload)
-        if patch:
-            self._analyst_status = 'applied'
-            await self.on_config_updated()
+        try:
+            recalc = int(payload.get('recalculated_at_ns') or 0)
+        except (TypeError, ValueError):
+            self._analyst_status = 'no_data'
+            return
+        applied = self._analyst_applied()
+        is_new = recalc > int(applied.get('recalculated_at_ns') or 0)
+
+        state = self._analyst_position_state()
+        channel_changed = self._remember_analyst_channel(payload, state)
+        slope_raw = payload.get('channel_slope')
+        if slope_raw is None and state['channels']:
+            slope_raw = state['channels'][-1].get('slope')
+        try:
+            slope = float(slope_raw) if slope_raw is not None else None
+        except (TypeError, ValueError):
+            slope = None
+
+        patch: dict = {}
+        if channel_changed:
+            for field in ('averaging_threshold_pnl', 'liquidation_pnl'):
+                if field not in side_payload:
+                    continue
+                try:
+                    new = float(side_payload[field])
+                    old = float(self.config.get(field) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if new > old:
+                    patch[field] = new
+
+        allowed = bool(side_payload.get('allowed'))
+        try:
+            b = float(side_payload.get('breakeven_pnl')
+                      if side_payload.get('breakeven_pnl') is not None
+                      else self.config.get('breakeven_pnl') or 0.0)
+        except (TypeError, ValueError):
+            b = float(self.config.get('breakeven_pnl') or 0.0)
+        try:
+            analyst_close = float(side_payload.get('close_pnl'))
+        except (TypeError, ValueError):
+            analyst_close = None
+
+        target = None
+        if slope is None:
+            if allowed and analyst_close is not None:
+                target = analyst_close
+                self._reset_analyst_step(state)
+        elif self._analyst_slope_opposite(side, slope):
+            if analyst_close is not None:
+                target = max(analyst_close, b)
+                self._reset_analyst_step(state)
+        elif allowed:
+            if analyst_close is not None:
+                target = analyst_close
+            self._reset_analyst_step(state)
         else:
+            n = self._analyst_close_steps()
+            if state['close_mode'] != 'step':
+                try:
+                    t0 = float(self.config.get('close_pnl') or 0.0)
+                except (TypeError, ValueError):
+                    t0 = 0.0
+                state['close_mode'] = 'step'
+                state['close_start'] = t0
+                state['close_step'] = max(0.0, (t0 - b) / n)
+                state['steps_done'] = 0
+            state['steps_done'] = min(
+                n, int(state.get('steps_done') or 0) + 1)
+            target = max(
+                b,
+                float(state.get('close_start') or 0.0)
+                - float(state.get('close_step') or 0.0)
+                * int(state.get('steps_done') or 0))
+
+        if target is not None:
+            old_close = float(self.config.get('close_pnl') or 0.0)
+            if abs(target - old_close) > 1e-9:
+                patch['close_pnl'] = target
+
+        if is_new and allowed:
+            p = self._diff_analyst_params(side_payload)
+            for field in ('close_pnl', 'averaging_threshold_pnl',
+                          'liquidation_pnl'):
+                p.pop(field, None)
+            patch.update(p)
+
+        marker_needed = is_new or channel_changed
+        if patch:
+            update_bot_config(self.bot_id, patch)
+            self.config.update(patch)
+            self._truncate_max_count()
+            if marker_needed:
+                self._save_analyst_applied(payload, side, side_payload)
+            self._save_analyst_position_state(state)
+            await self.on_config_updated()
+            self._analyst_status = 'applied'
+        else:
+            if marker_needed:
+                self._save_analyst_applied(payload, side, side_payload)
+            self._save_analyst_position_state(state)
             self._analyst_status = 'unchanged'
+
 
 
 
@@ -3095,13 +3472,16 @@ class GridBot(BaseBot):
         force_reset_rec = self.env['levels.signals'].search([
             ('position_id', '=', self._position_id),
             ('signal_number', '=', PANIC_SIGNAL_NUMBER),
+            ('signal_flag', '=', True),
+            ('real_flag', '=', False),
         ], limit=1)
         if force_reset_rec:
             self.logger.warning(
-                "force_reset_position: unfinished reset found on start — "
-                "completing local reset"
-            )
-            await self._close_position()
+                "force_reset_position: unfinished reset found on start - "
+                "waiting for execution confirmation")
+            self._force_reset_pending = True
+            self._force_reset_deadline_ns = (
+                self.get_time_ns() + FORCE_RESET_TIMEOUT_NS)
 
         # check if entry exists
         entry_records = self.env['levels.signals'].search([('signal_number', '=', 0)], limit=1)
@@ -3200,7 +3580,31 @@ class GridBot(BaseBot):
                             continue
 
                 await self._update_price_history(limit=2000)
+                if self._force_reset_pending:
+                    if self.get_time_ns() >= self._force_reset_deadline_ns:
+                        unfinished = self.env['levels.signals'].search([
+                            ('position_id', '=', self._position_id),
+                            ('signal_number', '=', PANIC_SIGNAL_NUMBER),
+                            ('signal_flag', '=', True),
+                            ('real_flag', '=', False),
+                        ], limit=1)
+                        if unfinished:
+                            self.logger.error(
+                                "force_reset_position: timeout waiting for "
+                                "execution feedback - repeating panic request")
+                            self._force_reset_pending = False
+                            await self.force_reset_position()
+                        else:
+                            self.logger.error(
+                                "force_reset_position: timeout waiting for "
+                                "execution feedback - unfinished panic signal "
+                                "not found; position kept")
+                            self._force_reset_deadline_ns = (
+                                self.get_time_ns() + FORCE_RESET_TIMEOUT_NS)
+                    await asyncio.sleep(interval)
+                    continue
                 await self._apply_analyst_parameters()
+                await self._refresh_execution_budget()
                 await self._check_grid_levels()
                 # If the grid is parked within _check_grid_levels
 				# (due to a pause triggered by a streak), do not complete the current measure.
@@ -3208,18 +3612,6 @@ class GridBot(BaseBot):
                     break
                 await self._check_smart_averaging()
                 await self._check_smart_executions()
-
-                # Force reset timeout: execution never confirmed.
-                if self._force_reset_pending and \
-                        self.get_time_ns() >= self._force_reset_deadline_ns:
-                    self.logger.error(
-                        "force_reset_position: timeout waiting for execution "
-                        "feedback — resetting locally as-is. If the exchange "
-                        "position was real, close it manually."
-                    )
-                    self._force_reset_pending = False
-                    await self._close_position()
-                    self._need_new_position = True
 
                 if self._need_new_position:
                     self._need_new_position = False
@@ -3256,6 +3648,7 @@ class GridBot(BaseBot):
                 self._analyst_bound_id = None
                 self._analyst_retry_at_ns = 0
                 self._analyst_status = None
+                self._clear_analyst_position_state()
             provider_changed = (
                 new_config.get('exchange_provider')
                 != self.config.get('exchange_provider')
@@ -3264,8 +3657,9 @@ class GridBot(BaseBot):
             if provider_changed:
                # Provider change — re-resolve the factory.
                 self._resolve_exchange_provider()
+            await self._refresh_execution_budget()
             self._truncate_max_count()
-            if not self.config.get('max_averaging_count'):
+            if self.config.get('max_averaging_count') is None:
                 self.config['max_averaging_count'] = self.config.get(
                     'max_averaging_count_initial', 1)
             update_bot_config(self.bot_id, self.config)

@@ -1,6 +1,7 @@
 # modules/broker/components.py
 # Copyright (c) 2026 sergson
 # Licensed under GNU General Public License v3.0
+# v 0.6.0
 
 import asyncio
 

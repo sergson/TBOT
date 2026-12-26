@@ -1,4 +1,5 @@
-# Broker Bot — Technical Manual
+# Broker Bot  v 0.6.0 — Technical Manual
+
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >

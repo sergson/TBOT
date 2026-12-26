@@ -6,7 +6,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-#
+# v 0.6.0
 import importlib
 import os
 from core.logger import perf_logger

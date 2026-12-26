@@ -1,4 +1,4 @@
-# Execution Bot — Technical Manual
+# Execution Bot v 0.6.0 — Technical Manual
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >
@@ -77,6 +77,7 @@ Execution Bot is the **execution layer** between a Grid bot and an exchange:
 - Places, cancels, and re-places orders according to a phase model (`phase1` / `phase2` / `phase3`).
 - Tracks execution state via broker's **order-update queue** and REST reconciliation.
 - Sends feedback to the grid (`record_execution`) with the actual fill and volume.
+- Publishes execution state to grid through `record_execution_state` (`q_total`, leverage, pause state).
 - Defends itself with a breaker (`auth` / `funds` / `invalid_order` / `network`), recovery after restart, and a reconciler for orphaned rows.
 
 **What the bot does NOT do:**
@@ -341,39 +342,40 @@ phase2_interval_ns = max(phase2_dur_ns // divisor, 50e6)
 
 The pre-flight stage computes the effective volume and verifies funds.
 
-**1. `_compute_auto_scale(rate, unit_volume, unit_volume_mode, max_scale)` → `(placed, raw_eff, uv_eff) | None`**
+**1. `_compute_auto_scale(rate, unit_volume, unit_volume_mode, max_scale)` -> `(placed, raw_eff, uv_eff) | None`**
 
 Contract:
 - `unit_volume` is the cost of one quantum (quote-currency when `unit_volume_mode == 'quote'`, base-currency otherwise).
 - On entry (non-reduce-only) `uv_eff` is raised until one quantum covers **both** exchange minimums (`min_cost` and `min_amount`). The bumped value is **persisted** into `bot_settings.unit_volume`, so the UI shows the effective number.
-- On `reduce_only` the value is never bumped; if `placed` is below the exchange minimum the call returns `None` (`scale_impossible`), and the grid receives a zero-fill.
-- `max_scale` guards against runaway: final `uv_eff` (after the precision bump) must not exceed `unit_volume × max_scale`.
+- On `reduce_only` the value is never bumped and never persisted. The base amount is rounded **up** to exchange precision/min. A positive raw amount does not become `scale_impossible` merely because it fell below precision after rounding.
+- `max_scale` guards against runaway: final `uv_eff` (after the precision bump) must not exceed `unit_volume x max_scale`.
 
 Algorithm:
 
-1. `ref_price = plan['price'] or best_price`. In `quote` mode, `ref_price <= 0` → `None` (cannot convert quote-per-quantum to base amount without a price). In `base` mode `ref_price` is not required.
-2. If `unit_volume_auto_scale = False` — return `(raw, raw, unit_volume)` untouched (no floor, no bump, no persist). This is the user's explicit choice; conformance with exchange minimums becomes the user's responsibility.
-3. Fetch `precision.amount`, `limits.amount.min`, `limits.cost.min` via broker `get_market`. Failure → `None`.
+1. `ref_price = plan['price'] or best_price`. In `quote` mode, `ref_price <= 0` -> `None` (cannot convert quote-per-quantum to base amount without a price). In `base` mode `ref_price` is not required.
+2. If `unit_volume_auto_scale = False` - return `(raw, raw, unit_volume)` untouched (no rounding, no bump, no persist). This is the user's explicit choice; conformance with exchange minimums becomes the user's responsibility.
+3. Fetch `precision.amount`, `limits.amount.min`, `limits.cost.min` via broker `get_market`. Failure -> `None`.
 4. **`reduce_only` path**:
-   - `raw = rate × unit_volume / ref_price` (quote) or `rate × unit_volume` (base);
-   - `placed = floor_step(raw, precision)`;
-   - reject (`None`) if `placed <= 0` or `placed < min_amount`.
-5. **Entry path — bump `uv_eff`**:
-   - quote: `uv_eff = max(uv, min_cost, min_amount × ref_price)`;
+   - `raw = rate x unit_volume / ref_price` (quote) or `rate x unit_volume` (base);
+   - `placed = ceil_step(raw, precision)`;
+   - if `placed` is positive but below `min_amount`, raise it with `ceil_step(min_amount, precision)`;
+   - return `None` only when no usable positive amount remains.
+5. **Entry path - bump `uv_eff`**:
+   - quote: `uv_eff = max(uv, min_cost, min_amount x ref_price)`;
    - base:  `uv_eff = max(uv, min_amount, min_cost / ref_price)`.
-6. `raw_eff = rate × uv_eff / ref_price` (quote) or `rate × uv_eff` (base); `placed = floor_step(raw_eff, precision)`.
-7. **Precision bump.** After floor, `placed` may still be below `min_amount` or `placed × ref_price` below `min_cost`. If so:
+6. `raw_eff = rate x uv_eff / ref_price` (quote) or `rate x uv_eff` (base); `placed = floor_step(raw_eff, precision)`.
+7. **Precision bump.** After floor, `placed` may still be below `min_amount` or `placed x ref_price` below `min_cost`. If so:
    - `target_placed = max(placed, min_amount, min_cost / ref_price)`;
-   - `n_steps = ceil(target_placed / precision)` — **integer**;
-   - **bounded-retry loop (3 iterations)**: `uv_eff = n_steps × precision × ref_price / rate` (quote) or `n_steps × precision / rate` (base); recompute `raw_eff, placed = _calc(uv_eff)`; exit when both `placed >= min_amount` and `placed × ref_price >= min_cost`; else `n_steps += 1` (integer step — no float drift). The retry absorbs ULP loss in the `uv_eff → raw_eff → placed` round-trip for awkward ratios like `rate × ref_price × precision`.
-8. **`max_scale` on the FINAL `uv_eff`** (after the precision bump): `uv_eff > unit_volume × max_scale` → `None` (`scale_impossible`). The bumped value is not persisted.
-9. **Sanity**: `placed <= 0`, `placed < min_amount`, `placed × ref_price < min_cost` → `None`.
-10. **Persist**: if `abs(uv_eff − unit_volume) > 1e-12` — write `uv_eff` into `bot_settings.unit_volume` and update `self.bot.config['unit_volume']` in memory. The in-memory update is **critical**: `_check_balance` (step 2 below) reads the buffer from the effective value, not the original input.
+   - `n_steps = ceil(target_placed / precision)` - **integer**;
+   - **bounded-retry loop (3 iterations)**: `uv_eff = n_steps x precision x ref_price / rate` (quote) or `n_steps x precision / rate` (base); recompute `raw_eff, placed = _calc(uv_eff)`; exit when both `placed >= min_amount` and `placed x ref_price >= min_cost`; else `n_steps += 1`. The integer `n_steps` avoids float drift; the retry absorbs ULP loss in the `uv_eff -> raw_eff -> placed` round-trip.
+8. **`max_scale` on the FINAL `uv_eff`** (after the precision bump): `uv_eff > unit_volume x max_scale` -> `None` (`scale_impossible`). The bumped value is not persisted.
+9. **Sanity**: `placed <= 0`, `placed < min_amount`, `placed x ref_price < min_cost` -> `None`.
+10. **Persist**: if `abs(uv_eff - unit_volume) > 1e-12` - write `uv_eff` into `bot_settings.unit_volume` and update `self.bot.config['unit_volume']` in memory. The in-memory update is **critical**: `_check_balance` (step 2 below) reads the buffer from the effective value, not the original input.
 
-On `None` → write `exchange_state='not_sent'`, `reject_reason='scale_impossible'`, `amount_placed=0`; send feedback; cleanup.
+On `None` -> write `exchange_state='not_sent'`, `reject_reason='scale_impossible'`, `amount_placed=0`; send feedback; cleanup.
 
-**2. `_check_balance(placed)`** — see §12.5.
-- Insufficient funds → reject with `insufficient_funds` + feedback + cleanup + `_register_breaker_failure('funds')`. `_cleanup()` runs **before** `_register_breaker_failure` — otherwise `_enter_paused` would finalize the manager and overwrite the reject reason.
+**2. `_check_balance(placed)`** - see §12.5.
+- Insufficient funds -> reject with `insufficient_funds` + feedback + cleanup + `_register_breaker_failure('funds')`. `_cleanup()` runs **before** `_register_breaker_failure` - otherwise `_enter_paused` would finalize the manager and overwrite the reject reason.
 - **Fail-open** on `fetch_balance` exception: returns True (the actual error will surface in `create_order`).
 
 **3. Write `amount_requested = raw_eff`** into `plan['amount_requested']` **and** into `current_order.amount_requested`. This is the invariant that keeps the feedback ratio in `[0, 1]` on a full fill (see §8.1).
@@ -401,30 +403,25 @@ Order:
 
 1. If `active_order` exists and state is non-terminal:
    - `cancel_order` + `_await_terminal_state` (3 s, or 1 s if `_stopping`).
-   - If not confirmed → `feedback_state='pending'`, `feedback_last_error='cancel_unconfirmed'`, cleanup, exit.
+   - If not confirmed -> `feedback_state='pending'`, `feedback_last_error='cancel_unconfirmed'`, cleanup, exit.
 2. If state is terminal:
-   - **NEW (Patch C+):** for `reduce_only` and `not is_panic`:
-     - **Zero-fill canceled/expired** (`amount_filled == 0`):
-       `_probe_net_position()` → if flat → `_force_complete_feedback()` + cleanup.
-       Otherwise leave as zero-fill canceled so grid can retry.
-     - **Partial close** — `state in ('canceled','expired')` with `amount_filled > 0`,
-       **or** `state == 'filled'` with `amount_filled < amount_requested × (1−REL_TOL)`
-       (Binance caps reduce-only to the real position size but reports
-       `executedQty == amount_placed`):
-       → `_maybe_market_close_remainder()`; on success — cleanup.
-   - Panic rows (`is_panic=True`) **do not** re-enter `_maybe_market_close_remainder` —
-     `_execute_panic_close` already sent its own feedback.
-   - If feedback not yet sent — send it.
+   - For `reduce_only` and `not is_panic`:
+     - `_probe_net_position()` is checked for any terminal state.
+     - If the exchange is flat -> `_force_complete_feedback()` + cleanup.
+     - If `total_filled > 0` (including `rejected` with prior partial fills) ->
+       `_maybe_market_close_remainder(force_market=full_close)`; on success - cleanup.
+   - Panic rows (`is_panic=True`) do not re-enter `_maybe_market_close_remainder` - `_execute_panic_close` already sent its own feedback.
+   - If feedback was not yet sent - send it.
    - Cleanup, exit.
-
-3. Otherwise — total across all attempts:
-   - `total >= placed × (1 - REL_TOL)` → `'filled'`.
-   - `total > 0` and below → `'partial'`; for `reduce_only` **and not is_panic** —
-     `_maybe_market_close_remainder()`.
-   - `total == 0` → `'canceled'` + `reject_reason='timeout'`.
-4. `_weighted_avg_fill_price` — weighted avg of the fill across all attempts.
+3. Otherwise - total across all attempts:
+   - `total >= placed x (1 - REL_TOL)` -> `'filled'`.
+   - `total > 0` and below -> `'partial'`; for `reduce_only` and not `is_panic` -> `_maybe_market_close_remainder()`.
+   - `total == 0` -> `'canceled'` + `reject_reason='timeout'`.
+4. `_weighted_avg_fill_price` - weighted avg of the fill across all attempts.
 5. `_send_feedback_for_row` (await).
 6. `_cleanup`.
+
+A rejected row with prior fills is therefore handled as a partial close instead of leaving grid waiting for a remainder that the executor stopped working on. `force_market` is enabled for a full close/liquidation signal; non-full/smart reduce-only paths keep the threshold behavior.
 
 ### 5.7. `_cleanup()`
 
@@ -435,15 +432,23 @@ Idempotent (guard `_cleaned`):
 - `current_order = None`.
 - Removes `(pos, sig)` from `bot.active_managers` and `bot.signal_tasks`.
 
-### 5.8. Reorder — `_place_or_replace_order`
+### 5.8. Reorder - `_place_or_replace_order`
 
-1. If `active_order` with same price — no-op.
-2. Cancel old → `_await_terminal_state`. If not confirmed — reorder stops.
-3. If cancel confirmed a fill — reorder not needed, `filled=True`.
-4. Otherwise: determine new price, `amount = plan.amount_placed - total_filled`.
-5. **B6:** reuse `current_order` only if `exchange_state='not_sent'` **and** `exchange_order_id is None`. Otherwise — new attempt.
-6. `create_limit_order` → immediately write `exchange_state='open'` (prevents the next reorder from reusing the row).
-7. If REST returned a terminal status — `process_order_update` immediately.
+1. If `active_order` with same price - no-op.
+2. Cancel old -> `_await_terminal_state`. If not confirmed - reorder stops.
+3. If cancel confirmed a fill - reorder not needed, `filled=True`.
+4. Otherwise:
+   - for a full close/liquidation, derive the remaining amount from the actual exchange net position;
+   - for other reduce-only signals, use `plan.amount_requested - total_filled`;
+   - for non-reduce-only signals, use `plan.amount_placed - total_filled`;
+   - normalize reduce-only amounts up to precision/min before submission.
+   - If the exchange is already flat, force-complete feedback; if the position sign does not match the close side, force-complete feedback without placing the wrong-side order.
+5. **B6:** reuse `current_order` only if `exchange_state='not_sent'` **and** `exchange_order_id is None`. Otherwise - new attempt.
+6. `create_limit_order` -> immediately write `exchange_state='open'` (prevents the next reorder from reusing the row).
+7. If REST returned a terminal status - `process_order_update` immediately.
+8. If a full-close amount is rejected by precision/min rules, switch to
+   `_maybe_market_close_remainder(force_market=True)` for the actual remainder
+   instead of exhausting retries on an unrepresentable amount.
 
 ### 5.9. Order watchdog (`_order_watchdog_loop`)
 
@@ -481,46 +486,52 @@ Dispatches by `status`:
 
 Terminal-state guard: if `row.id != current_order.id` and `row.exchange_state in TERMINAL_STATES` — ignore (protects against reorder race).
 
-### 5.12. Market-close remainder (Patch C+) — `_maybe_market_close_remainder`
+### 5.12. Market-close remainder (Patch C+) - `_maybe_market_close_remainder`
 
-Only for `reduce_only=True` and **not `is_panic`** (panic already sent its
-own feedback — never re-enter).
+Only for `reduce_only=True` and **not `is_panic`** (panic already sent its own
+feedback - never re-enter).
 
 `remaining` is derived from the **actual exchange position**, not from
 `_total_filled()`. The probe is `_probe_net_position()`:
 
-- `fetch_positions([symbol])` → signed net (`info.positionAmt`, fallback
+- `fetch_positions([symbol])` -> signed net (`info.positionAmt`, fallback
   `contracts` + `side`);
 - returns `None` on exception, `None` on `positions is None`, `None` on
   hedge mode / multiple non-zero positions (ambiguous);
 - caller falls back to `_total_filled()` only when `None`.
 
-Let `placed = plan.amount_placed`, `threshold = placed × close_market_fraction`
+Let `placed = plan.amount_placed`, `threshold = placed x close_market_fraction`
 (default `0.15`, configurable via grid constants).
 
-Sign protection: for `side='sell'` the exchange position must be ≥ 0
-(long); for `side='buy'` — ≤ 0 (short). If the sign disagrees with the
-close side — `_force_complete_feedback()` without placing an order.
+Sign protection: for `side='sell'` the exchange position must be >= 0
+(long); for `side='buy'` - <= 0 (short). If the sign disagrees with the
+close side - `_force_complete_feedback()` without placing an order.
+
+The method accepts `force_market=False`. Full close/liquidation handling and
+precision-error recovery pass `force_market=True`, which bypasses the large-
+remainder threshold for that close. The market amount is rounded up to exchange
+precision/min so a sub-precision residual is not sent raw.
 
 | Case | Behavior |
 |---|---|
-| `abs(net) <= placed × 1e-9` | Already flat → `_force_complete_feedback()` |
-| `abs(net) > threshold` | Too large for market → `_force_complete_feedback()` (grid absorbs at next `signal 0`) |
+| `abs(net) <= placed x 1e-9` | Already flat -> `_force_complete_feedback()` |
+| `abs(net) > threshold` and `force_market=False` | Too large for market -> `_force_complete_feedback()` (grid absorbs at next `signal 0`) |
+| `abs(net) > threshold` and `force_market=True` | Market-close the actual remainder |
 | `remaining <= threshold` | Up to `MAX_MARKET_CLOSE_ATTEMPTS = 3` market-close attempts, each with a new attempt row, `reduce_only=True`, wait `CLOSE_MARKET_WAIT_SEC = 10 s` |
 | `-2022` on reduce-only | `position_already_flat` (success) |
-| Terminal after attempt, **re-probe flat** | `_send_feedback_for_row(row)` → success |
+| Terminal after attempt, **re-probe flat** | `_send_feedback_for_row(row)` -> success |
 | Terminal after attempt, **re-probe not flat** | Feedback only if `amount_filled > 0`; retry |
-| Terminal after attempt, **probe returned `None`** | Fall back to `_total_filled() >= placed × (1−REL_TOL)` |
+| Terminal after attempt, **probe returned `None`** | Fall back to `_total_filled() >= placed x (1 - REL_TOL)` |
 | 3 failed attempts | `_force_complete_feedback()` (`reject_reason='forced_complete_after_failure'`) |
 
 The `_force_complete_feedback` writes a synthetic "filled" on the **current**
 plan row (`amount_filled = amount_requested`) so grid can reset; the
 actual exchange remainder is absorbed at the next `signal 0` via
-`_reconcile_entry_position`.
+`_reconcile_entry_position` when it could not be closed.
 
 **Key invariant:** after each market-close attempt the code re-probes the
-exchange. `_total_filled()` is only a book-keeping fallback when the
-probe is unavailable — it can over-report after a capped reduce-only fill.
+exchange. `_total_filled()` is only a book-keeping fallback when the probe is
+unavailable - it can over-report after a capped reduce-only fill.
 
 ### 5.13. `_reconcile_entry_position` (signal 0)
 
@@ -684,17 +695,21 @@ Built by `_build_feedback_payload(row)`:
 
 **Invariant.** `amount_requested` is the **effective** volume `raw_eff` (see §5.3), so `amount_filled / amount_requested ∈ [0, 1]` for all states, including a full fill with an auto-scale bump. A full fill yields `real_volume = signal_vol_rate` — no "quantum inflation" in `real_position_volume` on the grid side.
 
-### 8.1a. Async override — `_build_feedback_payload_async(row)`
+### 8.1a. Async override - `_build_feedback_payload_async(row)`
 
 Before sending, `_send_feedback_for_row` calls
 `_build_feedback_payload_async(row)`, which wraps
-`_build_feedback_payload` and applies a **reduce-only flat-override**:
+`_build_feedback_payload` and applies a **reduce-only flat-override**.
 
-1. `if not row.reduce_only or row.exchange_state != 'filled'` → return as-is.
-2. `fetch_positions([symbol])` via `order_manager`.
-   - Exception or `positions is None` → return as-is (safe).
-   - `nonzero > 1` (hedge mode) → return as-is (ambiguous).
-   - `abs(net) < 1e-9` (**exchange flat**) → override:
+1. The row must be reduce-only.
+2. The row state must be one of `filled`, `partial`, `rejected`, `canceled`,
+   `expired`.
+3. For non-filled states, the override applies to close/liquidation signals
+   (`-1`, `-2`); filled rows retain the original flat correction.
+4. `fetch_positions([symbol])` via `order_manager`.
+   - Exception or `positions is None` -> return as-is (safe).
+   - `nonzero > 1` (hedge mode) -> return as-is (ambiguous).
+   - `abs(net) < 1e-9` (**exchange flat**) -> override:
      `payload['real_volume'] = float(row.signal_vol_rate or 0.0)`.
 
 Why: Exchange may report a reduce-only order as fully `filled` even when
@@ -704,8 +719,9 @@ would under-report the close, and grid would wait forever for a
 remainder that no longer exists.
 
 This is a **second safety net**: even if `_finalize` skipped
-`_maybe_market_close_remainder` (e.g. `_stopping`), the feedback still
-reaches grid with the correct `real_volume`.
+`_maybe_market_close_remainder` (e.g. `_stopping`), or a row ended as
+`rejected`/`partial`, the feedback still reaches grid with the correct
+`real_volume` when the exchange is flat.
 
 ### 8.2. `feedback_state` lifecycle
 
@@ -748,6 +764,33 @@ Every `FEEDBACK_RETRY_INTERVAL_SEC = 5 s`, calls `_flush_pending_feedback_once(f
 - Otherwise — send (fire-and-forget).
 
 `_exit_paused` and `start()` call `_flush_pending_feedback_once(fire_and_forget=False)` — synchronous, result is needed before continuing.
+
+### 8.6. Execution-state publication - `record_execution_state`
+
+Execution publishes its runtime state to grid from `_publish_execution_state()`
+through the grid setter `record_execution_state`:
+
+```python
+{
+    'execution_bot_id': int,
+    'execution_paused': bool,
+    'pause_reason': str | None,
+    'can_reduce_only': bool,
+    'since_ns': int,
+    'state_at_ns': int,
+    'q_total': int,
+    'leverage': float,
+}
+```
+
+- The state is published every 5 seconds by the main loop and after relevant
+  lifecycle/pause changes.
+- `q_total` and `leverage` are used by grid to limit the effective
+  `max_averaging_count` (see §12.7 and the grid README).
+- `execution_paused` plus `pause_reason='insufficient_funds'` freezes grid
+  averaging.
+- Publishing uses the existing feedback exchange handle; no new database table
+  or extra grid contract field is introduced.
 
 ---
 
@@ -839,13 +882,14 @@ Called from `process_order_update` when `amount_filled > 0` and `not paused`: re
      - If `deadline_ns` passed → `reject_reason='stale_recovery'`, feedback.
      - Otherwise → `SignalManager.from_row` + `mgr.run()`.
 
-### 10.2. Reconciler — `_order_reconciler_loop` (every 5 s)
+### 10.2. Reconciler - `_order_reconciler_loop` (every 5 s)
 
-Runs `_reconcile_orders`, which handles three categories:
+Runs `_reconcile_orders`, which handles four categories:
 
-1. **Orphaned open/partial** — `exchange_state in ('open','partial')`, not in `active_managers`, and either `feedback_state in ('none','pending')` or `reject_reason='recovery_no_ref'`. Each → `_reconcile_row`.
-2. **`recovery_no_ref` rows** — same `_reconcile_row`.
-3. **Filled without feedback** — `exchange_state='filled'` and `feedback_state in ('none','pending')`; skip if `feedback_attempts >= FEEDBACK_MAX_ATTEMPTS`.
+1. **Orphaned open/partial** - `exchange_state in ('open','partial')`, not in `active_managers`, and either `feedback_state in ('none','pending')` or `reject_reason='recovery_no_ref'`. Each -> `_reconcile_row`.
+2. **`recovery_no_ref` rows** - same `_reconcile_row`.
+3. **Filled without feedback** - `exchange_state='filled'` and `feedback_state in ('none','pending')`; skip if `feedback_attempts >= FEEDBACK_MAX_ATTEMPTS`.
+4. **Flat close/liq rows** - `_reconcile_flat_closes()`: latest `-1`/`-2` rows in `partial`, `rejected`, `canceled` or `expired`, with `feedback_state='sent'`, no active manager, and no active position on the exchange. It writes `filled`, `amount_filled=amount_requested`, `reject_reason='forced_complete_after_external_flat'`, and sends the full close feedback. This covers manual/external exchange closes.
 
 ### 10.3. `_reconcile_row(row)`
 
@@ -944,25 +988,25 @@ Relative volume: `1.0` for entry, then depends on the strategy (`sum_prev`: 2, 4
 
 This formula produces the **pre-scaling** volume. The **effective** volume (`raw_eff`, `placed`) is produced by `_compute_auto_scale` (see §12.4). When `auto_scale=True`, `unit_volume` in the config may be larger than the user's original input (see the "ratchet" note in §12.4).
 
-### 12.4. Auto-scale — `unit_volume` = effective, persisted
+### 12.4. Auto-scale - `unit_volume` = effective, persisted
 
 **Contract.** The config always stores the **effective** `unit_volume`. The user edits the field in the form, but with `auto_scale=True` the bot raises it on the first entry signal to cover exchange minimums, persists the bumped value, and the UI then shows the effective number.
 
 **Bump rule** (entry, `reduce_only=False`):
-- quote: `uv_eff = max(uv, min_cost, min_amount × ref_price)`
+- quote: `uv_eff = max(uv, min_cost, min_amount x ref_price)`
 - base:  `uv_eff = max(uv, min_amount, min_cost / ref_price)`
 
-Then a **precision bump** may be required if, after `floor_step`, `placed` is still below `min_amount` or `placed × ref_price` is below `min_cost`. The bump computes `target_placed = max(placed, min_amount, min_cost / ref_price)`, `n_steps = ceil(target_placed / precision)` (integer), and enters a bounded 3-iteration retry: `uv_eff = n_steps × precision × ref_price / rate` (quote) or `n_steps × precision / rate` (base), recompute `placed`, exit when both minimums are satisfied, else `n_steps += 1`. The integer `n_steps` avoids float drift; the 3-iteration retry absorbs ULP loss in the `uv_eff → raw_eff → placed` round-trip for awkward ratios (e.g. `0.7 × 3.0 × 0.0001`).
+Then a **precision bump** may be required if, after `floor_step`, `placed` is still below `min_amount` or `placed x ref_price` is below `min_cost`. The bump computes `target_placed = max(placed, min_amount, min_cost / ref_price)`, `n_steps = ceil(target_placed / precision)` (integer), and enters a bounded 3-iteration retry: `uv_eff = n_steps x precision x ref_price / rate` (quote) or `n_steps x precision / rate` (base), recompute `placed`, exit when both minimums are satisfied, else `n_steps += 1`. The integer `n_steps` avoids float drift; the 3-iteration retry absorbs ULP loss in the `uv_eff -> raw_eff -> placed` round-trip.
 
 **Guard rails.**
 
-- **`max_scale`** (`0` = unlimited) is checked on the **final** `uv_eff` (after the precision bump): `uv_eff > unit_volume × max_scale` → reject `scale_impossible`, **not persisted**.
-- **`reduce_only`** is never bumped and never persisted. If `placed < min_amount` → `scale_impossible`, the grid receives a zero-fill.
+- **`max_scale`** (`0` = unlimited) is checked on the **final** `uv_eff` (after the precision bump): `uv_eff > unit_volume x max_scale` -> reject `scale_impossible`, **not persisted**.
+- **`reduce_only`** is never bumped and never persisted. The amount is rounded up to exchange precision/min; a positive raw amount below precision is raised rather than rejected as `scale_impossible`.
 - **`unit_volume_auto_scale = False`** disables bump and persist entirely; the order is submitted as-is, and conformance with exchange minimums becomes the user's responsibility. In `quote` mode with no available `ref_price` the order is rejected `scale_impossible` (the base amount cannot be computed without a price).
 
-**Ratchet.** `unit_volume` only moves **upward** with exchange minimum changes. It is **not** automatically reduced — reduction is a manual edit in the UI. This is deliberate: automatic downward adjustment could slide the value below real strategy needs on a temporary `min_cost` drop (e.g. after switching to another symbol) and stop covering the strategy's actual volume. To lower the value, edit it manually; the bot will re-bump on the next entry signal if the new value is below the exchange minimum.
+**Ratchet.** `unit_volume` only moves **upward** with exchange minimum changes. It is **not** automatically reduced - reduction is a manual edit in the UI. To lower the value, edit it manually; the bot will re-bump on the next entry signal if the new value is below the exchange minimum.
 
-### 12.5. Balance check — `_check_balance`
+### 12.5. Balance check - `_check_balance`
 
 Currency used for spending:
 
@@ -979,7 +1023,7 @@ buffer_quote = margin_buffer_ratio * unit_volume_quote
 unit_volume_quote = unit_volume * (1 if mode=='quote' else ref_price)
 ```
 
-`unit_volume` here is the **effective** value — `_compute_auto_scale` persists it and updates `self.bot.config['unit_volume']` in memory **before** `_check_balance` runs (see §5.3), so the buffer is computed from the scaled volume, not from the user's original input.
+`unit_volume` here is the **effective** value - `_compute_auto_scale` persists it and updates `self.bot.config['unit_volume']` in memory **before** `_check_balance` runs (see §5.3), so the buffer is computed from the scaled volume, not from the user's original input.
 
 Required:
 
@@ -989,13 +1033,60 @@ spot buy:  placed * ref_price + buffer_quote
 spot sell: placed + buffer_quote / ref_price
 ```
 
-If `available < required` → reject `insufficient_funds` + feedback + `_register_breaker_failure('funds')`.
+If `available < required` -> reject `insufficient_funds` + feedback + `_register_breaker_failure('funds')`.
 
-**Fail-open** on `fetch_balance` exception — returns True (no breaker; actual error will surface on `create_order`).
+**Fail-open** on `fetch_balance` exception - returns True (no breaker; actual error will surface on `create_order`).
 
 ### 12.6. Margin buffer
 
-`margin_buffer_ratio` (default `0.05`) — quote-balance reserve protecting against commission/slippage-driven rejects.
+Configured default: `margin_buffer_ratio = 0.001` (0.1% of full balance),
+range `0..1`. The UI label is "Funds buffer (share of balance)" with
+three-decimal input.
+
+The same setting has two uses:
+
+- per-order `_check_balance` uses `buffer_quote = margin_buffer_ratio * unit_volume_quote`;
+- the execution-state budget uses it as a share of full capacity:
+  `q_total = raw_total * (1 - margin_buffer_ratio)`.
+
+`SignalManager._check_balance` still contains a legacy internal fallback of
+`0.05` when the config key is absent. Configured bots use the form/normalization
+default `0.001`.
+
+### 12.7. Execution state and `q_total`
+
+Execution publishes its state via `record_execution_state` (see §8.6). The
+budget is computed by `_calc_total_quantums()`:
+
+```
+margin_per_quantum = unit_quote / leverage
+raw_total          = floor(total_balance / margin_per_quantum)
+q_total            = floor(raw_total * (1 - margin_buffer_ratio))
+```
+
+where:
+
+- `total_balance` is the quote `total` balance, falling back to `free + used`;
+- `unit_quote = unit_volume` in quote mode, or `unit_volume * price` in base mode;
+- `price` comes from the latest price buffer, falling back to broker
+  `get_latest_price`;
+- if price, balance, leverage or `unit_quote` is unavailable/zero, `q_total=0`.
+
+Grid converts the published budget to its own leverage:
+
+```
+q_total_grid = q_total * grid_leverage / execution_leverage
+```
+
+and accepts the next averaging level only while:
+
+```
+(current_position_volume + added_volume + next_volume) *
+    (1 + 1.3 * liquidation_pnl / 100) <= q_total_grid
+```
+
+`q_total` is a capacity budget, not an order amount. The per-order
+`_check_balance` path is still evaluated separately.
 
 ---
 
@@ -1020,11 +1111,11 @@ Defaults below reflect the **create/edit form** (`components.py`). Programmatic 
 
 | Key | Default | Notes |
 |---|---|---|
-| `unit_volume` | `1.0` | Positive float. **Effective value** — auto-scale bumps it up and persists the result. |
+| `unit_volume` | `1.0` | Positive float. **Effective value** - auto-scale bumps it up and persists the result. |
 | `unit_volume_mode` | `quote` | `quote` \| `base` |
-| `unit_volume_auto_scale` | `True` | Raise `unit_volume` to exchange `min_cost` / `min_amount`; persists the bumped value. Reduce-only orders are never bumped. |
-| `max_scale` | `0` | `0` = unlimited; otherwise `uv_eff` (final, after precision bump) ≤ `unit_volume × max_scale`. |
-| `margin_buffer_ratio` | `0.05` | Clamped `[0, 1]` |
+| `unit_volume_auto_scale` | `True` | Raise `unit_volume` to exchange `min_cost` / `min_amount`; persists the bumped value. Reduce-only orders are never bumped; their amount is rounded up to precision/min. |
+| `max_scale` | `0` | `0` = unlimited; otherwise `uv_eff` (final, after precision bump) <= `unit_volume x max_scale`. |
+| `margin_buffer_ratio` | `0.001` | Share of full capacity reserved by the `q_total` budget; also used by the per-order quote-buffer formula; range `0..1`, UI step `0.001`. |
 
 ### 13.3. Timing
 
@@ -1041,7 +1132,7 @@ Defaults below reflect the **create/edit form** (`components.py`). Programmatic 
 
 | Key | Default | Notes |
 |---|---|---|
-| `max_order_rows` | `10000` | Clamped `[100, 100000]` |
+| `max_order_rows` | `1000` | Clamped `[100, 100000]` |
 | `stats_sample_size` | `500` | Clamped `[100, 10000]` |
 
 ### 13.5. Breaker
@@ -1149,7 +1240,7 @@ Runs every 100 poll iterations with a 60 s TTL guard.
 |---|---|
 | `timeout` | Limit did not fill during phase2; finalize reports `canceled` |
 | `stale_signal` | Deadline passed before the signal could be processed |
-| `scale_impossible` | Auto-scale returned `None`: `placed <= 0`, `placed < min_amount`, `placed × ref_price < min_cost`, `uv_eff > unit_volume × max_scale`, or `unit_volume_auto_scale=False` in quote mode with no reference price |
+| `scale_impossible` | Auto-scale returned `None`: no usable positive amount, entry `uv_eff > unit_volume x max_scale`, or `unit_volume_auto_scale=False` in quote mode with no reference price |
 | `insufficient_funds` | Balance below `required + buffer` |
 | `order_rejected` | Exchange returned generic reject |
 | `order_expired` | Exchange returned `expired` |
@@ -1166,6 +1257,7 @@ Runs every 100 poll iterations with a 60 s TTL guard.
 | `superseded` | Reorder/rebuild replaced the attempt |
 | `close_retry_timeout` | A market-close remainder attempt timed out |
 | `forced_complete_after_failure` | Market-close attempts exhausted; grid feedback forced |
+| `forced_complete_after_external_flat` | Exchange position is flat; reconcile full close feedback |
 
 ---
 
@@ -1264,13 +1356,15 @@ A reduce-only order that closes a position smaller than `amount_placed`
 is reported by Binance as `filled` with `executedQty == amount_placed`.
 `order.filled` therefore overstates the true closed volume.
 
-Handled by three layers:
-1. `_finalize` treats `filled < amount_requested × (1−REL_TOL)` as
+Handled by four layers:
+1. `_finalize` treats `filled < amount_requested x (1 - REL_TOL)` as
    partial and calls `_maybe_market_close_remainder`;
 2. `_maybe_market_close_remainder` re-probes `fetch_positions` after
-   every attempt — `_total_filled` is only a fallback;
-3. `_build_feedback_payload_async` — second safety net that overrides
-   `real_volume = signal_vol_rate` when the probe confirms flat.
+   every attempt - `_total_filled` is only a fallback;
+3. `_build_feedback_payload_async` - second safety net that overrides
+   `real_volume = signal_vol_rate` when the probe confirms flat;
+4. `_reconcile_flat_closes()` - periodic flat-close reconciliation for
+   manual/external closes and non-final close rows.
 
 ---
 
@@ -1305,8 +1399,14 @@ If grid generates a signal after its deadline:
 ### 19.6. Reduce-only
 
 - All negative signals (`signal_number < 0`) are sent with `reduce_only=True`.
-- `-2022` / `ReduceOnly rejected` → `position_already_flat` (not an error).
-- Auto-scale never bumps `unit_volume` for reduce-only orders.
+- `-2022` / `ReduceOnly rejected` -> `position_already_flat` (not an error).
+- Auto-scale never bumps or persists `unit_volume` for reduce-only orders; the
+  order amount is rounded up to exchange precision/min.
+- Full close/liquidation remainders use the actual exchange net position and
+  can switch to a market close or force-complete feedback; non-full/smart
+  reduce-only paths retain the threshold behavior.
+- A periodic flat-close reconciler covers close rows whose terminal state still
+  did not produce full grid feedback.
 
 ### 19.7. Panic close
 

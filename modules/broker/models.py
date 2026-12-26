@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 import os
 
@@ -431,30 +432,48 @@ class BrokerBot(BaseBot):
             except Exception:
                 pass
 
-        # 2. fetch positions
-        try:
-            r = await self._service.rest_call(
+        async def read_signed_position():
+            r_pos = await self._service.rest_call(
                 ex, mt, 'fetch_positions', {}, key_id=key_id)
-            positions = r.result or []
-        except Exception:
-            positions = []
+            positions = r_pos.result or []
+            for p in positions:
+                p_symbol = p.get('symbol')
+                if p_symbol and p_symbol != symbol:
+                    continue
+                p_info = p.get('info') or {}
+                amt = p_info.get('positionAmt')
+                try:
+                    if amt is not None:
+                        signed = float(amt)
+                    else:
+                        contracts = float(p.get('contracts') or 0)
+                        p_side = str(p.get('side') or '').lower()
+                        signed = (-abs(contracts)
+                                  if p_side == 'short'
+                                  else abs(contracts))
+                except (TypeError, ValueError):
+                    continue
+                if abs(signed) > 0:
+                    return signed
+            return 0.0
 
-        size = 0.0
-        close_side = 'sell'
-        for p in positions:
-            try:
-                contracts = float(p.get('contracts') or 0)
-            except (TypeError, ValueError):
-                contracts = 0.0
-            if abs(contracts) > 0:
-                size = abs(contracts)
-                close_side = 'sell' if contracts > 0 else 'buy'
-                break
+        # 2. fetch position by this symbol
+        try:
+            signed = await read_signed_position()
+        except Exception as e:
+            return {'closed_size': 0.0,
+                    'errors': [f'fetch_positions_failed: {e}'],
+                    'orders_canceled': orders_canceled,
+                    'avg_fill_price': None}
 
-        if size == 0.0:
+        if abs(signed) == 0.0:
             return {'closed_size': 0.0, 'errors': [],
                     'orders_canceled': orders_canceled,
                     'avg_fill_price': None}
+
+        size = abs(signed)
+        close_side = 'sell' if signed > 0 else 'buy'
+        tolerance = max(1e-12, size * 1e-9)
 
         try:
             r_close = await self._service.rest_call(
@@ -464,13 +483,41 @@ class BrokerBot(BaseBot):
                  'params': {'reduceOnly': True}},
                 key_id=key_id, timeout_sec=30.0)
             filled_price = (r_close.result or {}).get('average')
-            return {'closed_size': size, 'errors': [],
-                    'orders_canceled': orders_canceled,
-                    'avg_fill_price': filled_price}
         except Exception as e:
+            # A reduce-only rejection may mean the position was already
+            # closed by another action. Verify it instead of guessing.
+            try:
+                remaining_signed = await read_signed_position()
+            except Exception:
+                remaining_signed = None
+            if (remaining_signed is not None
+                    and abs(remaining_signed) <= tolerance):
+                return {'closed_size': 0.0, 'errors': [],
+                        'orders_canceled': orders_canceled,
+                        'avg_fill_price': None}
             return {'closed_size': 0.0, 'errors': [str(e)],
                     'orders_canceled': orders_canceled,
                     'avg_fill_price': None}
+
+        # 3. confirm the actual result; never assume that no exception means
+        # the position is fully closed.
+        try:
+            remaining_signed = await read_signed_position()
+        except Exception as e:
+            return {'closed_size': 0.0,
+                    'errors': [f'fetch_positions_verify_failed: {e}'],
+                    'orders_canceled': orders_canceled,
+                    'avg_fill_price': filled_price}
+        remaining = abs(remaining_signed)
+        if remaining <= tolerance:
+            return {'closed_size': size, 'errors': [],
+                    'orders_canceled': orders_canceled,
+                    'avg_fill_price': filled_price}
+        return {'closed_size': max(0.0, size - remaining),
+                'errors': [f'panic_close_incomplete:remaining={remaining}'],
+                'orders_canceled': orders_canceled,
+                'avg_fill_price': filled_price}
+
 
     # --- order updates ---
 

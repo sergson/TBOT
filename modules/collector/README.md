@@ -1,4 +1,4 @@
-# Collector Bot — Technical Manual
+# Collector Bot v 0.6.0 — Technical Manual
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >

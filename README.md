@@ -1,4 +1,4 @@
-T.B.O.T — Trading Bot Open Toolkit
+T.B.O.T — Trading Bot Open Toolkit v 0.6.0
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >
@@ -18,6 +18,24 @@ T.B.O.T — Trading Bot Open Toolkit
 > - This software is provided **for educational and research purposes only**, "as is", without warranty of any kind.
 > - The author and contributors assume **no responsibility or liability** for any financial loss, missed profit, sanction, or other damage incurred through the use of this software.
 > - **Never trade with funds you cannot afford to lose.** Test on demo/testnet environments and with minimal capital first.
+
+---
+
+## 0.6.0 Release Highlights
+
+- **Execution-aware averaging budget**: execution publishes `q_total` and its
+  leverage; grid caps the effective averaging depth with a worst-case
+  liquidation reserve.
+- **Close and remainder hardening**: reduce-only quantities are rounded up,
+  full-close remainders use the actual exchange position, and flat positions
+  are reconciled periodically.
+- **Analyst zones and source logic**: side availability uses explicit channel
+  zones and an optional second analyst source with AND / OR / NOT / XOR logic.
+- **Regression/B lifecycle**: Regression windowing, persisted B points, B0
+  TTL, full-return cancellation and pinned-fit acceptance are documented in the
+  Grid Analyst manual.
+- **Version**: this release consolidates the latest analyst, grid and
+  execution changes under 0.6.0.
 
 ---
 
@@ -163,53 +181,66 @@ Grid-averaging bot. Builds a price grid, emits signals, processes fills, manages
 
 - Modes: **single-bot** (`execution_timeout_sec=0` — grid emulates fills locally) and **two-bot** (grid sends signals to an Execution bot and waits for feedback).
 - Per-position `position_id`, levels in `levels.signals`, closed positions in `deals.history`, price ticks in `price.history`.
-- Emits signal types `0` (entry), `1..N` (averaging), `-1` (liquidation), `-2` (close), `-999999` (panic — handled by execution).
-- Capabilities for execution: `signal`, `record_execution`, `get_position_id`, `timeout`, `execution_reserve_sec`, `request_close_position`, `constants` (panic number, close-market fraction, etc.).
+- Emits signal types `0` (entry), `1..N` (averaging), `-1` (liquidation), `-2` (close), `-999999` (panic — handled by execution), and smart-reverse signals below `-100`.
+- Capabilities for execution: `signal`, `record_execution`, `get_position_id`, `timeout`, `execution_reserve_sec`, `request_close_position`, `constants`, and the `record_execution_state` setter.
+- **Execution-state averaging budget**: execution publishes `q_total` and leverage; grid converts `q_total` to grid leverage and limits `max_averaging_count` with:
+  `candidate_total * (1 + 1.3 * liquidation_pnl / 100) <= q_total_grid`.
 - Sanity checks on history transfer, `skipped_position_ids` for manual review, `close_dust_fraction` for precision-remainder handling.
 - **Consumes `ohlcv_data` as sparse** — Rule G applies. Missing candles in the historical window are treated as "no data", not as zero-price ticks.
-- **Optional `grid_analyst` integration** — when an analyst is selected, the form prefills the seven contract fields; on the first entry grid considers only `allowed` sides and chooses the one with the larger `side_target` (tie: `long`). Runtime data is read only through `ExchangeHandle`; denied sides are never applied. `max_averaging_count` is written to `max_averaging_count_initial`. Closing is independent of the analyst.
+- **Active `grid_analyst` integration**: when an analyst is selected, the form prefills the seven contract fields; on the first entry grid considers only final `allowed` sides and chooses the one with the larger `side_target` (tie: `long`). Runtime data is read only through `ExchangeHandle`.
+- Analyst close behavior is active when an analyst is selected: `close_pnl` is used as the close target; when the current side is denied and the position is open, grid steps `close_pnl` toward breakeven over `analyst_close_steps` poll intervals.
 - UI: live grid chart + history chart + deals table with Prev/Next navigation, "Close Position" and "Force Reset" buttons.
 
 ### Grid Analyst (`modules/grid_analyst/`)
 
 Channel-chain analyst. Builds a chain of trading channels in normalized PNL
-coordinates from closed Collector candles and publishes per-side parameter sets
-for Grid through the `grid_parameters` capability.
+coordinates and publishes final per-side parameter sets through the
+`grid_parameters` capability.
 
 - Data is obtained from the Collector through `ExchangeHandle` mappings
   `candles` / `ohlcv` and `market_info` / `market_context`; there is no direct
   cross-bot DB access.
-- Only closed candles drive channel geometry, breakouts, acceptance and
-  validity. A timeframe change in the Collector is detected through
-  `market_info` and triggers a full chain reinitialization.
+- An analyst may optionally select another `grid_analyst` as its side
+  availability source. The source also provides `grid_parameters`; no
+  symbol/exchange/market/timeframe compatibility filter is applied, and the UI
+  excludes only the analyst itself.
+- Closed candles drive channel geometry, breakouts, acceptance and validity.
+  The live candle drives the live `p` position and side-availability refresh.
+  A timeframe change in the Collector triggers a full chain reinitialization.
 - Each channel carries `W`, `β`, `A`, `D`, `Q`, `p_ref`, generation, state and
-  validity. Breakout channels are anchored to `c0`; `c1` is a closed
-  confirmation candle and defines the slope. Confirmation search has no fixed
-  candle limit.
-- Build width is limited to `3 × W_base` and to
-  `t(c0) + 3 × (t(c1) − t(c0))`. Building candidates expand only on the
-  unanchored side. A building breakout is detected on any side; the store keeps
-  only one latest building revision. Stale/validity rebuilds use the size cap
-  `3 × W_old`.
-- Side payload contains `allowed`, `deny_reason`, `side_target` and the seven
-  contract fields. Values are present even when `allowed=false` for form
-  prefill; Grid checks `allowed` itself.
-- The analyst does not manage positions, does not close positions and does not
-  override Grid's close logic.
-- UI: form, active/building card, PNL high/low chart, and `Reset` (clears
-  channels, parameters and price history).
-- Tables: `analyst_channels`, `analyst_parameters`, `analyst_prices`.
+  validity. ZigZag breakout channels are anchored to `c0`; Regression channels
+  use the Regression state machine.
+- Side availability uses explicit price-position zones:
+  `edge_dead_zone = 0.10 (0..0.4)`, `long_zone_upper = 0.70 (0..0.7)`,
+  `short_zone_lower = 0.30 (0.3..1)`; `CENTRALITY_MIN` is statistics-only.
+- Optional source logic is applied last with AND / OR / NOT / XOR. NOT negates
+  the source flag. If the source is unavailable or stale, logic is disabled and
+  the own result is used. The output format is unchanged; `allowed` is final.
+- Channel acceptance, `channel_valid`, raw targets, bootstrap and rebuild are
+  independent of zones and source logic.
+- Regression: window divisor 7 with a minimum of 5 and a fallback window;
+  persisted B points, B0 TTL (`min_series`), anchor shift with pinned-fit
+  acceptance, full-return cancellation, and B/building processing before
+  stale/invalid rebuild.
+- The analyst does not place orders or manage positions; grid uses its
+  `close_pnl` and may step it down when the side is denied.
+- UI: form, active/building card with zone and source diagnostics, PNL
+  high/low chart, and `Reset`.
+- Tables: `analyst_channels`, `analyst_parameters`, `analyst_prices`; source
+  diagnostics are stored in runtime config, not in new tables.
 
 ### Execution (`modules/execution/`)
 
-Trade-execution bot. Receives signals from a Grid bot, executes through the Broker, and sends feedback.
+Trade-execution bot. Receives signals from a Grid bot, executes through the Broker, and sends feedback and execution state.
 
 - **`SignalManager`** orchestrates each signal across phases: `phase1` (place at signal price), `phase2` (cancel-and-replace on price moves with cancel-confirm invariant), `phase3` (grace) — deadline derived from grid-supplied `source_timeout`.
 - **`OrderManager`** is a thin proxy to broker capabilities only — no own ccxt client, no own queue.
 - **`OrderUpdateQueue`**-consumer: execution polls `get_order_updates(owner_bot_id, since_id)` and routes by `clientOrderId`.
 - **Breaker / PAUSED**: `auth`, `funds`, `invalid_order`, `network` counters → pause with cooldown and probe-based unpause. `-999999` (panic) always executes.
-- **Recovery & reconciler**: `open`/`partial`/`not_sent` recovered on start; orphaned rows reconciled on a 5 s loop; feedback retried with 24 h cutoff.
-- **Precision-dust handling**: `close_dust_fraction` (in grid constants) vs `close_market_fraction` — small remainders collapsed by grid, medium remainders market-closed by execution, large remainders force-completed so grid can advance.
+- **Execution state**: publishes `q_total`, leverage and pause state to grid through `record_execution_state`; `q_total` is the executable full-balance capacity after `margin_buffer_ratio`.
+- **Recovery & reconciler**: `open`/`partial`/`not_sent` recovered on start; orphaned rows reconciled on a 5 s loop; feedback retried with 24 h cutoff; flat close/liq rows are reconciled against actual exchange positions.
+- **Close handling**: reduce-only amounts are rounded up to precision/min, reorder uses actual exchange position for full closes, rejected/partial close rows are finalized, and remaining positions can be market-closed or force-completed.
+- **Margin buffer**: `margin_buffer_ratio` defaults to `0.001` (0.1% of full capacity) and is used by the `q_total` budget; per-order balance checks retain their separate quote buffer calculation.
 - Uses `get_latest_price` (price feed) for the trading anchor; **does not** consume `get_trades` (raw stream is not its concern).
 - UI: orders chart (per-semantics shapes/colors), pause badge, account card, attention list with "Close" button.
 
@@ -222,17 +253,22 @@ Trade-execution bot. Receives signals from a Grid bot, executes through the Brok
 | broker | `[]` (infrastructure — no consumer dependency) |
 | collector | `["broker"]` |
 | grid | `["collector"]` |
-| grid_analyst | `["collector"]` (optional provider for grid) |
+| grid_analyst | `["collector"]` (optional parameter provider for grid; optional side source is another `grid_analyst` through runtime exchange) |
 | execution | `["grid"]` (also uses broker at runtime) |
 
 The manifests are advisory; the effective runtime dependency graph is:
 
 ```
-broker  ←─ collector  ←─ grid  ←─ execution
-   ↑                         ↑
-   └─────────────────────────┴── grid_analyst (optional)
-                (execution ↔ broker)
+broker <- collector <- grid <- execution
+                  ^
+                  |
+             grid_analyst
+             grid_analyst <-> grid_analyst (optional side source)
+execution -> grid (record_execution_state)
 ```
+
+The source analyst exchange is optional and has no symbol, exchange, market-type
+or timeframe filter. Only the analyst itself is excluded from the source list.
 
 ## ORM Layer and Declarative Models
 
@@ -486,9 +522,11 @@ On bot stop/removal, `BotManager` clears references to it from the `dynamics` of
 | grid_analyst | collector | `candles` (`ohlcv`), `market_info` (`market_info`, `market_context`) |
 | grid | collector | `candles` (`ohlcv`) |
 | grid | grid_analyst (optional) | `grid_parameters` (`grid_parameters`, `analyst_parameters`) |
+| grid_analyst | grid_analyst (optional) | `grid_parameters` (`grid_parameters`, `analyst_parameters`) as side source; no symbol/timeframe filter |
 | execution | grid | `signal`, `timeout`, `execution_reserve_sec`, `request_close_position`, `constants` |
 | execution | broker | `get_latest_price`, `get_broker_status`, `get_market`, `get_markets`, `create_market_order`, `create_limit_order`, `cancel_order`, `fetch_order`, `fetch_open_orders`, `fetch_positions`, `fetch_balance`, `set_leverage`, `panic_close`, `get_order_updates`, `cleanup_order_updates`, `register_key_owner`, `unregister_key_owner` |
 | execution → grid (feedback) | grid | `record_execution` (`grid_fill`, `execution`, `fill_order`) |
+| execution → grid (state) | grid | `record_execution_state` (`execution_state`) |
 
 ## Core Components
 
@@ -588,7 +626,8 @@ Grid-specific:
 | Key                        | Description                                                       |
 |----------------------------|-------------------------------------------------------------------|
 | `collector_bot_id`         | source of candles                                                 |
-| `analyst_bot_id`           | optional `grid_analyst`; parameters arrive via `grid_parameters`  |
+| `analyst_bot_id`           | optional `grid_analyst`; final side parameters arrive via `grid_parameters` |
+| `analyst_close_steps`      | poll intervals used to reduce `close_pnl` toward breakeven when the analyst side is denied |
 | `leverage`                 | used in PnL computations                                          |
 | `averaging_strategy`       | `equal` / `sum_prev` / `double` / `triple`                        |
 | `max_averaging_count_initial` | reset value after a position close                             |
@@ -601,11 +640,18 @@ Grid-specific:
 | Key | Description |
 |---|---|
 | `collector_bot_id` | Collector used through `ExchangeHandle` |
+| `channel_type` | `ZigZag` or `Regression` |
 | `leverage`, `averaging_strategy`, `max_averaging_count` | grid parameter context |
 | `breakeven_pnl` | minimum acceptable side target |
 | `breakout_share` | breakout threshold as a fraction of `W` |
 | `min_series_length`, `center_shift_limit` | acceptance / centrality parameters |
 | `stale_candles` | stale window |
+| `edge_dead_zone` | edge dead zone, default `0.10`, range `0..0.4` |
+| `long_zone_upper` | long-zone upper bound, default `0.70`, range `0..0.7` |
+| `short_zone_lower` | short-zone lower bound, default `0.30`, range `0.3..1` |
+| `side_source_bot_id` | optional source analyst; no symbol/timeframe filter |
+| `side_logic_long` | `and` / `or` / `not` / `xor` for long |
+| `side_logic_short` | `and` / `or` / `not` / `xor` for short |
 | `poll_interval_sec` | optional poll override |
 | `history_limit`, `history_trim_share` | price-history retention |
 
@@ -617,6 +663,7 @@ Execution-specific:
 | `feedback_bot_id`       | optional feedback target (defaults to source)                        |
 | `broker_key_id`         | key stored in Broker's vault (required)                              |
 | `unit_volume` / `unit_volume_mode` | base or quote sizing per signal unit                        |
+| `margin_buffer_ratio`   | share of full balance reserved by the `q_total` budget; default `0.001`, range `0..1` |
 | `poll_divisor`          | signal polls per source TTL (`poll_interval = source_timeout / divisor`) |
 | `stale_price_sec`       | freshness threshold for best-price feed                              |
 | `breaker_*`             | thresholds for `invalid_order`, `insufficient_funds`, `network`      |

@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """grid_analyst storage layer: reading and writing through the ORM (`env`).
 
@@ -41,6 +42,12 @@ class AnalystStore:
                     ('expand_until_ns', 'INTEGER DEFAULT 0'),
                     ('fixed_side', 'TEXT DEFAULT \'\''),
                     ('width_limit', 'REAL DEFAULT 0'),
+                    ('breakout_at_ns', 'INTEGER DEFAULT 0'),
+                    ('breakout_level', 'REAL DEFAULT 0'),
+                    ('breakout_direction', 'TEXT DEFAULT \'\''),
+                    ('breakout_confirm_at_ns', 'INTEGER DEFAULT 0'),
+                    ('breakout_anchor_at_ns', 'INTEGER DEFAULT 0'),
+                    ('breakout_anchor_level', 'REAL DEFAULT 0'),
                 ):
                     if name not in cols:
                         self.env.conn.execute(
@@ -76,6 +83,15 @@ class AnalystStore:
             expand_until_ns=int(row.get('expand_until_ns') or 0),
             fixed_side=row.get('fixed_side') or '',
             width_limit=float(row.get('width_limit') or 0.0),
+            breakout_at_ns=int(row.get('breakout_at_ns') or 0),
+            breakout_level=float(row.get('breakout_level') or 0.0),
+            breakout_direction=row.get('breakout_direction') or '',
+            breakout_confirm_at_ns=int(
+                row.get('breakout_confirm_at_ns') or 0),
+            breakout_anchor_at_ns=int(
+                row.get('breakout_anchor_at_ns') or 0),
+            breakout_anchor_level=float(
+                row.get('breakout_anchor_level') or 0.0),
         )
 
     @staticmethod
@@ -101,6 +117,12 @@ class AnalystStore:
             'expand_until_ns': int(channel.expand_until_ns),
             'fixed_side': channel.fixed_side,
             'width_limit': float(channel.width_limit),
+            'breakout_at_ns': int(channel.breakout_at_ns),
+            'breakout_level': float(channel.breakout_level),
+            'breakout_direction': channel.breakout_direction,
+            'breakout_confirm_at_ns': int(channel.breakout_confirm_at_ns),
+            'breakout_anchor_at_ns': int(channel.breakout_anchor_at_ns),
+            'breakout_anchor_level': float(channel.breakout_anchor_level),
             'valid': True,
             'invalid_reason': None,
         }
@@ -132,6 +154,16 @@ class AnalystStore:
             recs[0].write({'state': const.STATE_PREVIOUS,
                            'closed_at_ns': int(closed_at_ns)})
 
+    def close_channel(self, channel_id: int,
+                      closed_at_ns: int) -> None:
+        """End a channel at its child c0; keep it for the chart."""
+        if not channel_id:
+            return
+        recs = self.env[self.CHANNELS].search(
+            [('id', '=', int(channel_id))], limit=1)
+        if recs:
+            recs[0].write({'closed_at_ns': int(closed_at_ns)})
+
     def set_valid(self, channel_id: int, valid: bool,
                   reason: Optional[str] = None) -> None:
         """Validity flag and reason — for diagnostics in the DB."""
@@ -148,6 +180,25 @@ class AnalystStore:
             [('id', '=', int(channel_id))], limit=1)
         if recs:
             recs[0].write(self._channel_values(channel))
+
+    def update_breakout(self, channel_id: int, breakout: dict) -> None:
+        recs = self.env[self.CHANNELS].search(
+            [('id', '=', int(channel_id))], limit=1)
+        if recs:
+            recs[0].write({
+                'breakout_at_ns': int(breakout.get('at_ns') or 0),
+                'breakout_level': float(breakout.get('level') or 0.0),
+                'breakout_direction': breakout.get('direction') or '',
+                'breakout_confirm_at_ns': int(
+                    breakout.get('confirm_at_ns') or 0),
+                'breakout_anchor_at_ns': int(
+                    breakout.get('anchor_at_ns') or 0),
+                'breakout_anchor_level': float(
+                    breakout.get('anchor_level') or 0.0),
+            })
+
+    def clear_breakout(self, channel_id: int) -> None:
+        self.update_breakout(channel_id, {})
 
     # ------------------------------------------------------------------
     # Per-side result
@@ -210,6 +261,7 @@ class AnalystStore:
             'recalculated_at_ns': 0,
             'generation': 0,
             'channel_id': None,
+            'channel_slope': None,
             'stale': False,
         }
         for row in rows:
@@ -223,6 +275,7 @@ class AnalystStore:
                 result['generation'] = int(
                     row.get('normalization_generation') or 0)
                 result['channel_id'] = row.get('channel_id')
+                result['channel_slope'] = row.get('channel_slope')
                 result['stale'] = bool(row.get('stale'))
         return result
 
@@ -396,6 +449,17 @@ class AnalystStore:
             records[0].write(values)
             return int(records[0].id)
         return self.create_channel(channel)
+
+    def drop_building_channel(self, channel_id: int) -> None:
+        if not channel_id:
+            return
+        manager = self.env[self.CHANNELS]
+        rows = manager.search([
+            ('id', '=', int(channel_id)),
+            ('state', '=', const.STATE_BUILDING),
+        ], limit=1)
+        if rows:
+            rows[0].unlink()
 
     def drop_building_channels(self, generation: int) -> int:
         """Drop all non-accepted candidates."""

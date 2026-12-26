@@ -1,4 +1,4 @@
-# Grid Bot — Technical Manual
+# Grid Bot v 0.6.0 — Technical Manual
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >
@@ -33,7 +33,9 @@ Fully ported to the `core.database` ORM layer. No raw SQL in the bot logic; all 
 - UI indicator for `expected vs current position volume` mismatch.
 - Single-bot (emulated execution) and two-bot (real execution) modes.
 - Consistent UI styling (`ui_compact`, `info_panel`, `compact_table`).
-- Optional analyst signal gating before close.
+- Optional `grid_analyst` integration: final side availability, runtime
+  parameter application and analyst-driven close target handling.
+- Execution-state averaging budget based on `q_total`.
 - Entry-timeout protection: rebuild streak + auto-pause.
 
 ---
@@ -46,7 +48,7 @@ Fully ported to the `core.database` ORM layer. No raw SQL in the bot logic; all 
 │              │   capability "candles" │ (this module)│
 └──────────────┘                        └──────┬───────┘
                                                │
-                      signal (0..N, -1, -2, -3)│
+                 signal (entry/avg/close/liq/smart/panic)
                                                ▼
                                         ┌──────────────┐
                                         │  Execution   │
@@ -61,11 +63,37 @@ Fully ported to the `core.database` ORM layer. No raw SQL in the bot logic; all 
 
 - **Consumer** of collector's candle data (capability `ohlcv_data`, keyword `"candles"`).
 - **Provider** of execution signals (capability `signal`) and **consumer** of execution feedback (capability `record_execution`).
-- **Optional** consumer of an analyst bot's `signal` (capability keywords `"close"`, `"direction"`). Currently `_get_analyst_signal()` is a **stub returning `None`** — the `use_analyst_close=1` branch will wait forever; do not enable it until the analyst capability is implemented.
+- **Optional** consumer of a `grid_analyst`'s `grid_parameters` (final
+  side availability and contract fields) through `ExchangeHandle`.
+- **Provider** of the `record_execution_state` setter to the execution
+  bot, which publishes `q_total`, leverage and pause state.
 
 **Dependency in `__manifest__.py`:** `"depends": ["collector"]`.
 
 ---
+
+## Analyst integration
+
+An optional `analyst_bot_id` connects grid to a `grid_analyst` through the
+`grid_parameters` capability. Grid never reads the analyst database directly.
+
+- The form prefetches the seven contract fields.
+- On the first entry, grid considers only final `allowed` sides and chooses the
+  side with the larger `side_target` (tie: `long`).
+- If no side is allowed, grid does not open a new position.
+- Existing positions keep their direction; later analyst updates are applied
+  only to that direction.
+- Runtime application is deferred while an unfinished signal exists
+  (`signal_flag=1`, `real_flag=0`).
+- `close_pnl` from the analyst is used as the close target.
+- When the current side is denied and a position is open, grid steps
+  `close_pnl` toward `breakeven_pnl` over `analyst_close_steps` poll intervals.
+- When the channel slope is opposite to the current side, grid uses
+  `max(analyst_close, breakeven)`.
+- `analyst_close_steps` defaults to `10` and is clamped to `1..1000`.
+- Analyst close handling is active whenever an analyst is selected.
+- `analyst_applied` and `analyst_position_state` in `bot_settings` are internal
+  application markers.
 
 ## How the Grid Bot Works
 
@@ -86,16 +114,17 @@ In both modes the plan lives in `levels_signals`; the difference is whether `rea
 
 Iterates every `poll_interval_sec`:
 
-1. **Config-dirty check** — if `self.config_dirty` is set, calls `on_config_updated()` (which recalculates levels).
-2. **Collector health check** — `_get_cached_collector_status()` (2 s TTL). If the collector is not `running`/`paused` — skips the loop iteration (with a throttled warning once per 5 min). If `unknown` — proceeds with caution.
-3. **`_update_price_history(limit=2000)`** — incremental sync from the collector (see below).
-4. **`_check_grid_levels()`** — signal generation (entry / averaging / close / liquidation / timeouts).
-5. **If `self.running` became `False`** (parked by entry-cannot-execute) — breaks out.
-6. **`_check_smart_averaging()`** — smart reverse signals.
-7. **`_check_smart_executions()`** — post-fill processing for smart signals.
-8. **Force-reset timeout check** — if `_force_reset_pending` and deadline passed, resets locally with an error log.
-9. **`_need_new_position` handling** — if set:
-   - If any `real_flag=1` rows exist → `_close_position()` (move to history, new position_id).
+1. **Config-dirty check** - if `self.config_dirty` is set, calls `on_config_updated()` (which recalculates levels).
+2. **Collector health check** - `_get_cached_collector_status()` (2 s TTL). If the collector is not `running`/`paused` - skips the loop iteration (with a throttled warning once per 5 min). If `unknown` - proceeds with caution.
+3. **`_update_price_history(limit=2000)`** - incremental sync from the collector (see below).
+4. **Force-reset timeout check** - if `_force_reset_pending` and the deadline passed, repeats the panic request or keeps the position, as appropriate.
+5. **`_apply_analyst_parameters()`** - applies the current analyst side result and close-target step-down.
+6. **`_refresh_execution_budget()`** - combines the latest `execution_state` with `q_total` and refreshes the effective averaging limit.
+7. **`_check_grid_levels()`** - signal generation (entry / averaging / close / liquidation / timeouts).
+8. **`_check_smart_averaging()`** - smart reverse signals.
+9. **`_check_smart_executions()`** - post-fill processing for smart signals.
+10. **`_need_new_position` handling** - if set:
+   - If any `real_flag=1` rows exist -> `_close_position()` (move to history, new position_id).
    - Then `_rebuild_levels(direction, current_price, current_ts)`.
 
 ### Price history sync (`_update_price_history`)
@@ -127,7 +156,7 @@ Uses `current_price = self._price_history[-1][1]` (last known close).
 3. **Effective avg/vol** via `_get_effective_avg_vol(last_exec)` (with 1 s cache).
 4. **PnL** = `sign * (current_price / effective_avg - 1) * lev * 100`.
 5. **Liquidation**: if `pnl <= -liquidation_pnl` and no pending `-1` — creates a `-1` signal (order type from `liquidation_order_type`, default `market`). In single-bot mode — closes immediately.
-6. **Close**: `pnl >= breakeven_pnl` (optionally gated by analyst), `pnl >= close_pnl` — creates `-2` (order type `limit`). Guard: if any `-2` row is already `real_flag=1`, skip (grid has already been reset by `_apply_feedback_to_record`).
+6. **Close**: `pnl >= breakeven_pnl`, `pnl >= close_pnl` - creates `-2` (order type `limit`). When an analyst is selected, its `close_pnl` and close-target step-down logic determine the target. Guard: if any `-2` row is already `real_flag=1`, skip (grid has already been reset).
 7. **Averaging levels** — for each unexecuted level with `signal_number >= 1`, `real_flag=0`, `signal_flag=0`, `signal_retry < MAX_SIGNAL_RETRIES`:
    - **Immediate cross** — `current_price` already crossed the level → `_create_signal` with `signal_timestamp=current_ts`.
    - **Predictive** — linear extrapolation of the last two candles over `execution_reserve_sec`. If the level will be reached within `reserve_sec` — creates the signal with `signal_timestamp = now + time_to_cross`.
@@ -218,6 +247,29 @@ Before transferring rows to history, each entry/averaging row with `real_flag=1`
 - `_check_smart_executions` — when a smart signal fills with `real_vol_rate > 0`, the parent is marked `signal_smart_reversed=-2`, `max_averaging_count` is incremented (up to the hard cap), and `_update_levels()` is called.
 - `_reset_lost_smart_parents` / `_maybe_reset_lost_smart_parent` — parents whose smart children were all cancelled or failed are reset to `signal_smart_reversed=0`.
 
+### Execution-state averaging budget (`q_total`)
+
+Execution publishes `record_execution_state` with `q_total`, its effective
+`leverage`, `execution_paused` and `pause_reason`. Grid stores that payload as
+`self._execution_state` and recalculates the averaging budget in
+`_refresh_execution_budget()`.
+
+When an execution state and a last executed entry exist, grid computes:
+
+```text
+q_total_grid = q_total * grid_leverage / execution_leverage
+r = 1.3 * liquidation_pnl / 100
+candidate_total = current_position_volume + added_volume + next_level_volume
+candidate_total * (1 + r) <= q_total_grid
+```
+
+The effective averaging limit is capped at the number of consecutive levels
+whose worst-case liquidation volume fits. Pending levels above the effective
+limit are cancelled. If execution is paused for `insufficient_funds`, grid sets
+`_averaging_frozen` and stops adding averaging levels. If execution state or
+`q_total` is unavailable, the existing averaging count is not reduced by this
+budget.
+
 ### Capabilities provided
 
 ```python
@@ -227,6 +279,10 @@ def get_capabilities(self):
             {"keywords": ["grid_signal", "signal", "order_signal"], ...},
         "record_execution":  # executor feedback
             {"keywords": ["grid_fill", "execution", "fill_order"], ...},
+        "record_execution_state":  # execution state setter
+            {"getter": None,
+             "setter": self._set_execution_state,
+             "keywords": ["record_execution_state", "execution_state"], ...},
         "get_position_id":   # current position_id
             {"keywords": ["position_id"], ...},
         "get_signals_by_position":  # active + history rows for a position
@@ -254,11 +310,21 @@ def get_capabilities(self):
 
 `close_market_fraction` is a separate knob from `close_dust_fraction`:
 
+`close_market_fraction` remains the threshold for the default
+`_maybe_market_close_remainder()` path. For a full close/liquidation (-1 or -2),
+execution may force market-close the actual exchange remainder even when it is
+above that threshold.
+
 | Range of remaining | Behavior |
 |---|---|
-| `≤ close_dust_fraction × plan_vol` (grid, default 1%) | Treated as 0 — position reset |
-| `≤ close_market_fraction × plan_vol` (execution, 15%) | Market-closed by execution |
-| `> close_market_fraction × plan_vol` | `force-complete` feedback; residual absorbed at the next signal 0 |
+| `<= close_dust_fraction * plan_vol` (grid, UI default 2%, internal fallback 1%) | Treated as dust - position reset |
+| `<= close_market_fraction * plan_vol` (execution, 15%) | Market-closed by execution |
+| `> close_market_fraction * plan_vol` when `force_market=False` | `force-complete` feedback; residual absorbed at the next signal 0 |
+| `> close_market_fraction * plan_vol` for a full close (`force_market=True`) | Market-close the actual remainder |
+| exchange flat, latest close/liq row still non-final | Periodic `_reconcile_flat_closes()` sends full close feedback |
+
+The executor also publishes `forced_complete_after_external_flat` when a manual
+or external close is confirmed by the flat-position reconciler.
 
 ### Public methods for external callers
 
@@ -342,7 +408,6 @@ Key-value store (values JSON-encoded).
 | `current_position_id`        | UUID of the currently active position |
 | `collector_bot_id`           | Linked collector bot |
 | `analyst_bot_id`             | Optional analyst bot |
-| `use_analyst_close`          | `1` / `0` |
 | `leverage`                   | Leverage for PnL |
 | `close_pnl`                  | Target PnL% |
 | `exchange_provider`          | `'ccxt'` (default) / `'tbotex'` |
@@ -369,8 +434,8 @@ Defaults below are what the **UI form** (`form_component`) shows for a new bot. 
 |-------------------------------|---------|----------------|-------------|
 | `collector_bot_id`            | INTEGER | *required*     | OHLCV source |
 | `collector_table`             | TEXT    | `None` (auto)  | Optional table-name override in the collector DB |
-| `analyst_bot_id`              | INTEGER | `None`         | Optional entry/exit gate (currently a stub) |
-| `use_analyst_close`           | INTEGER | `0`            | Wait for the analyst before close |
+| `analyst_bot_id`              | INTEGER | `None`         | Optional `grid_analyst`; final side parameters arrive via `grid_parameters` |
+| `analyst_close_steps`         | INTEGER | `10`           | Poll intervals used to step `close_pnl` toward breakeven when the analyst side is denied; `[1, 1000]` |
 | `exchange_provider`           | TEXT    | `"ccxt"`       | `"ccxt"` or `"tbotex"` |
 | `leverage`                    | INTEGER | `10`           | PnL multiplier |
 | `averaging_strategy`          | TEXT    | `"sum_prev"`   | `"equal"`, `"sum_prev"`, `"double"`, `"triple"` |
@@ -381,7 +446,7 @@ Defaults below are what the **UI form** (`form_component`) shows for a new bot. 
 | `close_pnl`                   | REAL    | `50.0`         | Target PnL% for a full close |
 | `liquidation_pnl`             | REAL    | `90`           | PnL% for a forced liquidation |
 | `liquidation_order_type`      | TEXT    | `"market"`     | `"market"` or `"limit"` |
-| `close_dust_fraction`         | REAL    | `0.02`         | Precision-dust threshold (fraction of `plan_vol`); clamped to `[0.001, 0.1]` |
+| `close_dust_fraction`         | REAL    | `0.02`         | Precision-dust threshold (fraction of `plan_vol`); UI default 2%, internal fallback 1%; clamped to `[0.001, 0.1]` |
 | `poll_interval_sec`           | INTEGER | `30`           | Main-loop period |
 | `execution_timeout_sec`       | INTEGER | `0`            | Max wait for the executor; `0` → single-bot emulation |
 | `recalc_strategy`             | TEXT    | `"recalc_grid"`| On timeout: `"recalc_grid"`, `"market_order"`, `"none"` |
@@ -393,8 +458,7 @@ Defaults below are what the **UI form** (`form_component`) shows for a new bot. 
 
 ### Normalization (`prepare_config_for_save`)
 
-- `use_analyst_close` — list → `int` (`1` if `1` in list, else `0`).
-- Numeric fields coerced to `int` when not `None`: `leverage`, `max_averaging_count`, `smart_averaging_count`, `poll_interval_sec`, `execution_timeout_sec`, `execution_reserve_sec`, `history_days`, `history_positions_limit`.
+- Numeric fields coerced to `int` when not `None`: `leverage`, `max_averaging_count`, `smart_averaging_count`, `poll_interval_sec`, `execution_timeout_sec`, `execution_reserve_sec`, `history_days`, `history_positions_limit`, `analyst_close_steps`.
 - `smart_averaging_count ≤ max_averaging_count`.
 - Float fields with defaults: `averaging_threshold_pnl=20.0`, `breakeven_pnl=4.0`, `close_pnl=50.0`, `liquidation_pnl=90.0`.
 - `history_days` clamped to `[1, 365]`, default `7`.
@@ -497,13 +561,13 @@ Handling described in "Feedback handling".
 Groups of fields (all `inline=True`):
 
 - **Source:** Collector (dropdown), Collector Table Name (auto-populated), Analyst (dropdown).
-- **Use analyst signal for closing:** `RadioItems`.
 - **Grid:**
   - `leverage` (1..500, default 10)
   - `averaging_strategy` (default `sum_prev`)
   - `averaging_threshold_pnl` (1..95, default 70)
   - `max_averaging_count` (1..500, default 3)
   - `smart_averaging_count` (0..500, default 2)
+  - `analyst_close_steps` (1..1000, default 10)
   - `breakeven_pnl` (default 4.0)
   - `close_pnl` (default 50.0)
   - `liquidation_pnl` (default 90)
@@ -528,7 +592,7 @@ Groups of fields (all `inline=True`):
 ┌─ #N Grid Bot ← Collector Bot #M [status color] ──────────────┐
 │                                                                │
 │ Collector: M (table: auto)                                    │
-│ Analyst:   — | Use for close: False                           │
+│ Analyst:   #N | close steps: 10                             │
 │ Grid:      Leverage 10 | Strategy sum_prev | ...              │
 │ PNL:       Break-even 4.0% | Close 50.0% | Liq 90%            │
 │ Loop:      Poll 30s | Timeout 0s | Recalc recalc_grid | ...   │
@@ -623,7 +687,6 @@ Logger names:
 | `Panic/Close/Liquidation already executed for pos=... Refusing to recreate` | Attempt to re-emit a closing signal | Position is parked for reset (`_need_new_position=True`) |
 | Grid enters `paused` with `entry_cannot_execute` | Entry could not be filled after `MAX_ENTRY_RESET_STREAK` rebuilds | Check executor / broker / exchange orders, then manually Start |
 | Force Reset does nothing | Single-bot mode with no active exchange position | Expected — reset is local only in single-bot |
-| `_get_analyst_signal()` blocks closing | Analyst capability is a stub returning `None` | Disable `use_analyst_close` until the analyst bot is implemented |
 
 ### Diagnostic commands
 
