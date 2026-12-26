@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """UI grid_analyst: form, card, chart, callbacks.
 
@@ -49,11 +50,29 @@ def form_component(current_bot_id=None):
         for b in all_bots if b["type"] == "collector"
     ] or [{"label": "None", "value": None}]
 
+    source_options = [{"label": "None", "value": None}]
+    for b in all_bots:
+        if b.get("type") != "grid_analyst":
+            continue
+        if str(b.get("id")) == str(current_bot_id):
+            continue
+        source_options.append({
+            "label": f"{b['name']} (ID {b['id']})",
+            "value": b["id"],
+        })
+
     collector_bot_id = None
     leverage = const.DEFAULT_LEVERAGE
     strategy = const.DEFAULT_STRATEGY
     max_count = const.DEFAULT_MAX_COUNT
     breakeven = const.DEFAULT_BREAKEVEN
+    channel_type = const.DEFAULT_CHANNEL_TYPE
+    edge_dead_zone = const.DEFAULT_EDGE_DEAD_ZONE
+    long_zone_upper = const.DEFAULT_LONG_ZONE_UPPER
+    short_zone_lower = const.DEFAULT_SHORT_ZONE_LOWER
+    source_bot_id = None
+    logic_long = const.DEFAULT_SOURCE_LOGIC
+    logic_short = const.DEFAULT_SOURCE_LOGIC
 
     editing = current_bot_id is not None
     config = {}
@@ -64,6 +83,13 @@ def form_component(current_bot_id=None):
         strategy = config.get('averaging_strategy', strategy)
         max_count = config.get('max_averaging_count', max_count)
         breakeven = config.get('breakeven_pnl', breakeven)
+        channel_type = config.get('channel_type', channel_type)
+        edge_dead_zone = config.get('edge_dead_zone', edge_dead_zone)
+        long_zone_upper = config.get('long_zone_upper', long_zone_upper)
+        short_zone_lower = config.get('short_zone_lower', short_zone_lower)
+        source_bot_id = config.get('side_source_bot_id', source_bot_id)
+        logic_long = config.get('side_logic_long', logic_long)
+        logic_short = config.get('side_logic_short', logic_short)
 
     timeframe = config.get('timeframe')
     timeframe_line = html.Div(
@@ -89,6 +115,16 @@ def form_component(current_bot_id=None):
             type="number", value=max_count, min=1, max=500, step=1, inline=True,
         ),
         dropdown_field(
+            {"type": FIELD_PREFIX, "field": "channel_type"},
+            "Channel Type",
+            options=[
+                {"label": "ZigZag", "value": const.CHANNEL_TYPE_ZIGZAG},
+                {"label": "Regression", "value": const.CHANNEL_TYPE_REGRESSION},
+            ],
+            value=channel_type, inline=True,
+            help_text="Breakout channel construction mode",
+        ),
+        dropdown_field(
             {"type": FIELD_PREFIX, "field": "averaging_strategy"},
             "Averaging Strategy",
             options=[
@@ -109,6 +145,57 @@ def form_component(current_bot_id=None):
             "Breakeven PNL (%)",
             type="number", value=breakeven, min=0, step=0.01, inline=True,
             help_text="Minimum acceptable target; also the grid hysteresis",
+        ),
+        input_field(
+            {"type": FIELD_PREFIX, "field": "edge_dead_zone"},
+            "Edge dead zone",
+            type="number", value=edge_dead_zone, min=0, max=0.4, step=0.01,
+            inline=True,
+            help_text="Dead zone at both edges, share of channel width (0..0.4)",
+        ),
+        input_field(
+            {"type": FIELD_PREFIX, "field": "long_zone_upper"},
+            "Long zone upper",
+            type="number", value=long_zone_upper, min=0, max=0.7, step=0.01,
+            inline=True,
+            help_text="Long is allowed up to this price position (0..0.7)",
+        ),
+        input_field(
+            {"type": FIELD_PREFIX, "field": "short_zone_lower"},
+            "Short zone lower",
+            type="number", value=short_zone_lower, min=0.3, max=1, step=0.01,
+            inline=True,
+            help_text="Short is allowed above this price position (0.3..1)",
+        ),
+        dropdown_field(
+            {"type": FIELD_PREFIX, "field": "side_source_bot_id"},
+            "Side source analyst",
+            options=source_options,
+            value=source_bot_id,
+            inline=True,
+            help_text="Another analyst whose final side availability is used",
+        ),
+        dropdown_field(
+            {"type": FIELD_PREFIX, "field": "side_logic_long"},
+            "Long logic",
+            options=[
+                {"label": "AND", "value": const.LOGIC_AND},
+                {"label": "OR", "value": const.LOGIC_OR},
+                {"label": "NOT (source)", "value": const.LOGIC_NOT},
+                {"label": "XOR", "value": const.LOGIC_XOR},
+            ],
+            value=logic_long, inline=True,
+        ),
+        dropdown_field(
+            {"type": FIELD_PREFIX, "field": "side_logic_short"},
+            "Short logic",
+            options=[
+                {"label": "AND", "value": const.LOGIC_AND},
+                {"label": "OR", "value": const.LOGIC_OR},
+                {"label": "NOT (source)", "value": const.LOGIC_NOT},
+                {"label": "XOR", "value": const.LOGIC_XOR},
+            ],
+            value=logic_short, inline=True,
         ),
         timeframe_line,
     ], style=ui_compact.STYLE_FORM)
@@ -144,10 +231,35 @@ def prepare_config_for_save(raw_config: dict) -> dict:
         500)
     config['breakeven_pnl'] = max(
         _to_float(config.get('breakeven_pnl'), const.DEFAULT_BREAKEVEN), 0.0)
+    config['edge_dead_zone'] = min(max(
+        _to_float(config.get('edge_dead_zone'),
+                  const.DEFAULT_EDGE_DEAD_ZONE), 0.0), 0.4)
+    config['long_zone_upper'] = min(max(
+        _to_float(config.get('long_zone_upper'),
+                  const.DEFAULT_LONG_ZONE_UPPER), 0.0), 0.7)
+    config['short_zone_lower'] = min(max(
+        _to_float(config.get('short_zone_lower'),
+                  const.DEFAULT_SHORT_ZONE_LOWER), 0.3), 1.0)
+
+    raw_source = config.get('side_source_bot_id')
+    if raw_source in (None, '', 'None'):
+        config['side_source_bot_id'] = None
+    else:
+        try:
+            source_id = int(float(raw_source))
+            config['side_source_bot_id'] = source_id if source_id > 0 else None
+        except (TypeError, ValueError):
+            config['side_source_bot_id'] = None
+    if config.get('side_logic_long') not in const.LOGIC_OPS:
+        config['side_logic_long'] = const.LOGIC_AND
+    if config.get('side_logic_short') not in const.LOGIC_OPS:
+        config['side_logic_short'] = const.LOGIC_AND
 
     strategy = config.get('averaging_strategy')
     if strategy not in const.STRATEGIES:
         config['averaging_strategy'] = const.DEFAULT_STRATEGY
+    if config.get('channel_type') not in const.CHANNEL_TYPES:
+        config['channel_type'] = const.DEFAULT_CHANNEL_TYPE
 
     config.pop('bot_type', None)
     return config
@@ -284,6 +396,17 @@ def _render_panel(bot_id: int, config: dict):
             'marginBottom': '1px',
         }))
 
+    zone_d = float(config.get('edge_dead_zone',
+                              const.DEFAULT_EDGE_DEAD_ZONE))
+    zone_l = float(config.get('long_zone_upper',
+                              const.DEFAULT_LONG_ZONE_UPPER))
+    zone_s = float(config.get('short_zone_lower',
+                              const.DEFAULT_SHORT_ZONE_LOWER))
+    source_diag = config.get('_side_source_diag') or {}
+    if not isinstance(source_diag, dict):
+        source_diag = {}
+    long_diag = source_diag.get('long') or {}
+    short_diag = source_diag.get('short') or {}
     n = int(config.get('max_averaging_count') or 0)
     strategy = config.get('averaging_strategy') or '—'
 
@@ -314,7 +437,14 @@ def _render_panel(bot_id: int, config: dict):
         ("Leverage, L", _fmt(config.get('leverage'), 0)),
         ("Max averaging count, n", str(n)),
         ("Strategy", strategy),
+        ("Channel type", config.get('channel_type')
+                        or const.DEFAULT_CHANNEL_TYPE),
         ("Breakeven, B", _fmt(config.get('breakeven_pnl'))),
+        ("Edge dead zone", f"{_fmt(zone_d, 2)} .. {_fmt(1.0 - zone_d, 2)}"),
+        ("Long zone", f"{_fmt(zone_d, 2)} .. {_fmt(zone_l, 2)}"),
+        ("Short zone", f"{_fmt(zone_s, 2)} .. {_fmt(1.0 - zone_d, 2)}"),
+        ("Side source", f"#{config.get('side_source_bot_id')}"
+                        if config.get('side_source_bot_id') else "—"),
         ("Reference price, p_ref",
          _fmt(config.get('_norm_reference_price'), 6)),
 
@@ -330,7 +460,7 @@ def _render_panel(bot_id: int, config: dict):
         ("Grid step, A = W/(n+1)", _fmt(pick('grid_step'))),
         ("Pos. avg, PA=A·Σ(i·v_i)/Σ(v_i)", _fmt(pick('pos_avg'))),
         ("Drawdown, D=A·n−PA", _fmt(pick('strategy_drawdown'))),
-        ("Liquidation, Q=W−D", _fmt(pick('liquidation_level'))),
+        ("Liquidation, Q=W-D", _fmt(pick('liquidation_level'))),
         ("Channel slope, β", _fmt(pick('channel_slope'), 4)),
         ("Price pos., p", _fmt(ap, 3)),
         ("Centrality, c", _fmt(ac, 3)),
@@ -338,11 +468,25 @@ def _render_panel(bot_id: int, config: dict):
         ("Low. overlap, O_down", _fmt(v.get('lower_overlap'))),
         ("Long targ., T_l",
          f"{_fmt(long_row.get('side_target'))} | "
-         f"allowed={bool(long_row.get('allowed'))}"),
+         f"final allowed={bool(long_row.get('allowed'))}"),
+        ("Long own", f"allowed={bool(long_diag.get('own_allowed', long_row.get('allowed')))}"
+                     f" | {long_diag.get('own_deny_reason') or '—'}"),
+        ("Long source", f"{const.SOURCE_STATUS_LABELS.get(long_diag.get('source_status') or const.SOURCE_STATUS_NONE, const.SOURCE_STATUS_NONE)}"
+                        f" | allowed={bool(long_diag.get('source_allowed'))}"),
+        ("Long logic", long_diag.get('source_logic')
+                       or config.get('side_logic_long')
+                       or const.DEFAULT_SOURCE_LOGIC),
         ("Long deny reason", long_row.get('deny_reason') or '—'),
         ("Short targ., T_s",
          f"{_fmt(short_row.get('side_target'))} | "
-         f"allowed={bool(short_row.get('allowed'))}"),
+         f"final allowed={bool(short_row.get('allowed'))}"),
+        ("Short own", f"allowed={bool(short_diag.get('own_allowed', short_row.get('allowed')))}"
+                      f" | {short_diag.get('own_deny_reason') or '—'}"),
+        ("Short source", f"{const.SOURCE_STATUS_LABELS.get(short_diag.get('source_status') or const.SOURCE_STATUS_NONE, const.SOURCE_STATUS_NONE)}"
+                        f" | allowed={bool(short_diag.get('source_allowed'))}"),
+        ("Short logic", short_diag.get('source_logic')
+                        or config.get('side_logic_short')
+                        or const.DEFAULT_SOURCE_LOGIC),
         ("Short deny reason", short_row.get('deny_reason') or '—'),
         ("Raw long, R_l (c=1)", _fmt(v.get('raw_target_long'))),
         ("Raw short, R_s (c=1)", _fmt(v.get('raw_target_short'))),
@@ -361,7 +505,7 @@ def _render_panel(bot_id: int, config: dict):
             ("Grid step, A = W/(n+1)", _fmt(b.get('grid_step'))),
             ("Pos. avg, PA", _fmt(b.get('pos_avg'))),
             ("Drawdown, D=A·n−PA", _fmt(b.get('strategy_drawdown'))),
-            ("Liquidation, Q=W−D", _fmt(b.get('liquidation_level'))),
+            ("Liquidation, Q=W-D", _fmt(b.get('liquidation_level'))),
             ("Channel slope, β", _fmt(b.get('channel_slope'), 4)),
             ("Price pos., p", _fmt(bp, 3)),
             ("Centrality, c", _fmt(bc, 3)),

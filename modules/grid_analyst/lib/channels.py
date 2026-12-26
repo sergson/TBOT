@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """Pure state machine for the trading channel chain (§3.4-3.9, §3.12 of plan v11).
 
@@ -108,6 +109,9 @@ def renormalize_channel(channel: Channel, scale: float,
         pos_avg=pnl.affine(channel.pos_avg, scale),
         drawdown=pnl.affine(channel.drawdown, scale),
         liquidation=pnl.affine(channel.liquidation, scale),
+        breakout_anchor_level=pnl.affine(
+            channel.breakout_anchor_level, scale, shift),
+        breakout_level=pnl.affine(channel.breakout_level, scale, shift),
     )
 
 
@@ -172,17 +176,33 @@ def build_parameters(inp: RecalcInput, channel: Channel, o_up: float,
         raw_long, raw_short, inp.breakeven_pnl) and geo
 
     parameters: dict = {}
+    dead_zone = (p < inp.edge_dead_zone
+                 or p > 1.0 - inp.edge_dead_zone)
     for side, target in (('long', t_long), ('short', t_short)):
         reasons = []
         if not geo:
             reasons.append(const.STATUS_GEOMETRY_IMPOSSIBLE)
-        if c < const.CENTRALITY_MIN:
-            reasons.append('price_at_channel_edge')
         if target < inp.breakeven_pnl:
             reasons.append('target_below_breakeven')
+        if dead_zone:
+            reasons.append(const.REASON_PRICE_DEAD_ZONE)
+        elif not pnl.side_in_zone(
+                side, p, inp.edge_dead_zone,
+                inp.long_zone_upper, inp.short_zone_lower):
+            reasons.append(
+                const.REASON_PRICE_OUTSIDE_LONG_ZONE
+                if side == 'long'
+                else const.REASON_PRICE_OUTSIDE_SHORT_ZONE)
+        own_allowed = not reasons
         parameters[side] = {
-            'allowed': not reasons,
+            'allowed': own_allowed,
             'deny_reason': ','.join(reasons) if reasons else None,
+            'own_allowed': own_allowed,
+            'own_deny_reason': ','.join(reasons) if reasons else None,
+            'source_allowed': False,
+            'source_status': const.SOURCE_STATUS_NONE,
+            'source_logic': const.DEFAULT_SOURCE_LOGIC,
+            'source_bot_id': None,
             'leverage': float(inp.leverage),
             'averaging_strategy': inp.strategy,
             'averaging_threshold_pnl': channel.grid_step,
@@ -252,6 +272,64 @@ def denied_parameters(reason: str) -> dict:
     }
 
 
+def _logic_result(op: str, own: bool, source: bool) -> bool:
+    if op == const.LOGIC_OR:
+        return own or source
+    if op == const.LOGIC_NOT:
+        return not source
+    if op == const.LOGIC_XOR:
+        return own != source
+    return own and source
+
+
+def apply_side_source(parameters: dict, source_payload: Optional[dict],
+                      source_status: str, source_bot_id: Optional[int],
+                      logic_long: str, logic_short: str) -> dict:
+    """Apply the selected source analyst via the final truth-table layer.
+
+    `own_allowed` is the bot's own result before this layer.  The layer is
+    intentionally independent of the reasons for a denial: it works only
+    with the two booleans.  If the source is absent/unavailable/stale the
+    logic is ignored and the own result is used.
+    """
+    if source_status not in (
+            const.SOURCE_STATUS_NONE, const.SOURCE_STATUS_OK,
+            const.SOURCE_STATUS_UNAVAILABLE, const.SOURCE_STATUS_STALE):
+        source_status = const.SOURCE_STATUS_UNAVAILABLE
+    source_ok = source_status == const.SOURCE_STATUS_OK
+    source_readable = source_status in (
+        const.SOURCE_STATUS_OK, const.SOURCE_STATUS_STALE)
+    src = source_payload if isinstance(source_payload, dict) else {}
+    result = {}
+    for side, logic in (('long', logic_long), ('short', logic_short)):
+        if logic not in const.LOGIC_OPS:
+            logic = const.DEFAULT_SOURCE_LOGIC
+        row = dict(parameters.get(side) or {'allowed': False})
+        own = bool(row.get('allowed'))
+        own_reason = row.get('deny_reason')
+        source_side = src.get(side) if src else None
+        source_allowed = (
+            bool((source_side or {}).get('allowed'))
+            if source_readable and isinstance(source_side, dict) else False)
+        final = (_logic_result(logic, own, source_allowed)
+                 if source_ok else own)
+        row['own_allowed'] = own
+        row['own_deny_reason'] = own_reason
+        row['source_allowed'] = source_allowed
+        row['source_status'] = source_status
+        row['source_logic'] = logic
+        row['source_bot_id'] = source_bot_id
+        row['allowed'] = final
+        if final:
+            row['deny_reason'] = None
+        elif not own:
+            row['deny_reason'] = own_reason
+        else:
+            row['deny_reason'] = const.REASON_SOURCE_LOGIC_DENIED
+        result[side] = row
+    return result
+
+
 
 def _result(inp: RecalcInput, action: str, status: str,
             reason: Optional[str] = None,
@@ -262,7 +340,12 @@ def _result(inp: RecalcInput, action: str, status: str,
             last_out_ts: Optional[int] = None,
             closed_at_ns: Optional[int] = None,
             p_ref: Optional[float] = None,
-            pending_until_ns: int = 0) -> RecalcResult:
+            pending_until_ns: int = 0,
+            close_channel_id: Optional[int] = None,
+            close_channel_at_ns: Optional[int] = None,
+            breakout: Optional[dict] = None,
+            cancel_breakout: bool = False,
+            drop_building_id: Optional[int] = None) -> RecalcResult:
     return RecalcResult(
         action=action,
         status=status,
@@ -275,7 +358,12 @@ def _result(inp: RecalcInput, action: str, status: str,
         diagnostics=diagnostics or {},
         last_out_ts=(inp.last_out_ts if last_out_ts is None else last_out_ts),
         closed_at_ns=closed_at_ns,
+        close_channel_id=close_channel_id,
+        close_channel_at_ns=close_channel_at_ns,
         pending_until_ns=pending_until_ns,
+        breakout=breakout,
+        cancel_breakout=cancel_breakout,
+        drop_building_id=drop_building_id,
     )
 
 
@@ -482,8 +570,10 @@ def detect_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
                     tf_ns: int, channel: Optional[Channel] = None) -> Optional[dict]:
     """Channel breakout over closed candles.
 
-    The same detector for active and building. Confirmation search
-    is not limited by the number of candles.
+    Breakout is detected by candle high/low. The confirmation candle c1 is
+    not earlier than break_idx + BREAKOUT_CONFIRM_OFFSET. The width window
+    is only complete after c1 + BREAKOUT_WIDTH_TAIL, so out_idx is returned
+    only when that candle is closed.
     """
     channel = channel or inp.channel
     assert channel is not None
@@ -491,49 +581,60 @@ def detect_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
     direction: Optional[str] = None
     break_idx: Optional[int] = None
     out_idx: Optional[int] = None
+    breakout_price: Optional[float] = None
 
     for i, candle in enumerate(closed):
         if candle.open_ns <= channel.opened_at_ns:
             continue
-        close_p = pnl.pnl_price(candle.close, p_ref, inp.leverage)
+        high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
+        low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
         upper = channel.upper_at(candle.open_ns, tf_ns)
         lower = upper - channel.width
 
         if direction is None:
-            if close_p - upper > 0.0:
-                direction, break_idx = 'up', i
-            elif lower - close_p > 0.0:
-                direction, break_idx = 'down', i
+            up_pen = high_p - upper
+            down_pen = lower - low_p
+            if up_pen > 0.0 and down_pen > 0.0:
+                if up_pen >= down_pen:
+                    direction, break_idx, breakout_price = 'up', i, upper
+                else:
+                    direction, break_idx, breakout_price = 'down', i, lower
+            elif up_pen > 0.0:
+                direction, break_idx, breakout_price = 'up', i, upper
+            elif down_pen > 0.0:
+                direction, break_idx, breakout_price = 'down', i, lower
             else:
                 continue
-            if direction == 'up' and close_p - upper > threshold:
-                out_idx = i
-            elif direction == 'down' and lower - close_p > threshold:
-                out_idx = i
-            if out_idx is not None:
-                break
+            continue
+
+        if i < break_idx + const.BREAKOUT_CONFIRM_OFFSET:
+            if direction == 'up':
+                if high_p <= upper:
+                    direction, break_idx, breakout_price = None, None, None
+            else:
+                if low_p >= lower:
+                    direction, break_idx, breakout_price = None, None, None
             continue
 
         if direction == 'up':
-            if close_p - upper > threshold:
+            if high_p - breakout_price > threshold:
                 out_idx = i
                 break
-            if close_p <= upper:
-                direction, break_idx = None, None
+            if high_p <= upper:
+                direction, break_idx, breakout_price = None, None, None
         else:
-            if lower - close_p > threshold:
+            if breakout_price - low_p > threshold:
                 out_idx = i
                 break
-            if close_p >= lower:
-                direction, break_idx = None, None
+            if low_p >= lower:
+                direction, break_idx, breakout_price = None, None, None
 
     if direction is None or break_idx is None:
         return None
 
-    if out_idx is not None and out_idx < break_idx + 2:
-        # confirmation must be at least the third candle from c0
-        target = break_idx + 2
-        out_idx = target if target < len(closed) else None
+    if (out_idx is not None
+            and out_idx + const.BREAKOUT_WIDTH_TAIL >= len(closed)):
+        out_idx = None
 
     return {
         'direction': direction,
@@ -544,83 +645,772 @@ def detect_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
     }
 
 
+
 def build_from_breakout(inp: RecalcInput, closed: list[Candle], p_ref: float,
                         tf_ns: int, breakout: dict,
                         base: Optional[Channel] = None,
                         anchor: Optional[dict] = None) -> Optional[Channel]:
-    """Channel from c0/c1.
+    """Build the channel from c0/c1 and the candle before c0.
 
-    Initial width is c0..c1. Expansion starts on the candle after c1 and
-    lasts 3*(t(c1)-t(c0)); the window is stored on the channel.
+    The line starts on the old channel boundary one candle before breakout
+    (c0 + BREAKOUT_FIRST_POINT_OFFSET). The breakout candle c0 is retained
+    as the reference breakout point. Width is measured over the window from
+    that first point through c1 + BREAKOUT_WIDTH_TAIL.
     """
     base_channel = base or inp.channel
     assert base_channel is not None
     i0, i1 = breakout['break_idx'], breakout['out_idx']
     if i1 is None or i1 >= len(closed):
         return None
+    start = i0 + const.BREAKOUT_FIRST_POINT_OFFSET
+    if start < 0:
+        return None
+    if i1 + const.BREAKOUT_WIDTH_TAIL >= len(closed):
+        return None
+
+    c0 = closed[i0]
     c1 = closed[i1]
+    first = closed[start]
     direction = breakout['direction']
 
-    use_anchor = bool(
-        anchor
-        and anchor.get('direction') == direction
-        and int(anchor.get('ts_ns') or 0) < int(c1.open_ns))
-    if use_anchor:
-        t0 = int(anchor['ts_ns'])
-        level = float(anchor['level'])
-        start = next((i for i, c in enumerate(closed)
-                      if c.open_ns >= t0), None)
-        if start is None:
-            return None
-    else:
-        c0 = closed[i0]
-        t0 = int(c0.open_ns)
-        start = i0
-        level = None
-
+    t_break = int(c0.open_ns)
+    t0 = int(first.open_ns)
     t1 = int(c1.open_ns)
     steps_total = (t1 - t0) / tf_ns
     if steps_total <= 0.0:
         return None
-    max_width = const.MAX_BUILD_WIDTH_FACTOR * max(float(base_channel.width), EPS)
-    expand_until = int(t1 + tf_ns
-                       + const.BUILD_WIDTH_TIME_FACTOR * (t1 - t0))
+
+    max_width = const.MAX_BUILD_WIDTH_FACTOR * max(
+        float(base_channel.width), EPS)
+    expand_until = int(
+        t1 + tf_ns
+        + const.BUILD_WIDTH_TIME_FACTOR * (t1 - t_break))
+    end = i1 + const.BREAKOUT_WIDTH_TAIL
 
     if direction == 'up':
-        upper0 = level if use_anchor else base_channel.upper_at(t0, tf_ns)
+        upper0 = base_channel.upper_at(t0, tf_ns)
         h_out = pnl.pnl_price(c1.high, p_ref, inp.leverage)
         slope = (h_out - upper0) / steps_total
-        width = 0.0
-        for k in range(start, i1 + 1):
+        detrended_low = None
+        for k in range(start, end + 1):
             candle = closed[k]
-            line = upper0 + slope * ((candle.open_ns - t0) / tf_ns)
             low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
-            width = max(width, line - low_p)
-        width = min(ceil_width(max(width, EPS)), ceil_width(max_width))
+            x = (candle.open_ns - t0) / tf_ns
+            value = low_p - slope * x
+            if detrended_low is None or value < detrended_low:
+                detrended_low = value
+        width = max(upper0 - detrended_low, EPS)
+        width = min(ceil_width(width), ceil_width(max_width))
         channel = make_channel(t0, upper0, width, slope, inp)
         return replace(channel, confirm_at_ns=t1,
                        expand_until_ns=expand_until,
-                       fixed_side='lower', width_limit=max_width)
+                       fixed_side='upper', width_limit=max_width)
 
-    lower0 = level if use_anchor else base_channel.lower_at(t0, tf_ns)
+    lower0 = base_channel.lower_at(t0, tf_ns)
     l_out = pnl.pnl_price(c1.low, p_ref, inp.leverage)
     slope = (l_out - lower0) / steps_total
-    width = 0.0
-    for k in range(start, i1 + 1):
+    detrended_high = None
+    for k in range(start, end + 1):
         candle = closed[k]
-        line = lower0 + slope * ((candle.open_ns - t0) / tf_ns)
         high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
-        width = max(width, high_p - line)
-    width = min(ceil_width(max(width, EPS)), ceil_width(max_width))
+        x = (candle.open_ns - t0) / tf_ns
+        value = high_p - slope * x
+        if detrended_high is None or value > detrended_high:
+            detrended_high = value
+    width = max(detrended_high - lower0, EPS)
+    width = min(ceil_width(width), ceil_width(max_width))
     channel = make_channel(t0, lower0 + width, width, slope, inp)
     return replace(channel, confirm_at_ns=t1,
                    expand_until_ns=expand_until,
-                   fixed_side='upper', width_limit=max_width)
+                   fixed_side='lower', width_limit=max_width)
 
 
 
 
 
+
+
+
+
+
+# ----------------------------------------------------------------------
+# Regression channel construction
+# ----------------------------------------------------------------------
+def _regression_window(old: Channel, candles: list[Candle]) -> Optional[list[Candle]]:
+    """Window from half the active channel length through the freshest candle."""
+    start = None
+    for i, candle in enumerate(candles):
+        if candle.open_ns >= old.opened_at_ns:
+            start = i
+            break
+    if start is None:
+        return None
+    active_len = len(candles) - start
+    if active_len <= 0:
+        return None
+    window_len = max(
+        const.REGRESSION_FALLBACK_WINDOW,
+        active_len // max(int(const.REGRESSION_WINDOW_DIVISOR), 1))
+    if window_len < const.REGRESSION_MIN_WINDOW:
+        return None
+    if window_len > len(candles):
+        return None
+    return candles[-window_len:]
+
+
+def _regression_slope_window(window: list[Candle], p_ref: float,
+                             leverage: float) -> float:
+    if len(window) < 2:
+        return 0.0
+    xs = [float(i) for i in range(len(window))]
+    mids = [(pnl.pnl_price(c.low, p_ref, leverage)
+             + pnl.pnl_price(c.high, p_ref, leverage)) / 2.0
+            for c in window]
+    return _linear_slope(xs, mids)
+
+
+def _stored_regression_breakout(channel: Channel) -> Optional[dict]:
+    """B point persisted on the channel row, if any."""
+    if (not channel.breakout_at_ns
+            or channel.breakout_direction not in ('up', 'down')):
+        return None
+    return {
+        'direction': channel.breakout_direction,
+        'break_ts': int(channel.breakout_at_ns),
+        'level': float(channel.breakout_level),
+        'confirm_ts': int(channel.breakout_confirm_at_ns or 0),
+    }
+
+
+def _breakout_payload(event: Optional[dict],
+                     channel: Optional[Channel] = None) -> Optional[dict]:
+    if not event or not event.get('direction'):
+        return None
+    anchor_at = 0
+    anchor_level = 0.0
+    if (channel is not None
+            and int(channel.breakout_at_ns or 0) == int(event['break_ts'])
+            and channel.breakout_direction == event['direction']):
+        anchor_at = int(channel.breakout_anchor_at_ns or 0)
+        anchor_level = float(channel.breakout_anchor_level or 0.0)
+    return {
+        'at_ns': int(event['break_ts']),
+        'level': float(event['level']),
+        'direction': str(event['direction']),
+        'confirm_at_ns': int(event.get('confirm_ts') or 0),
+        'anchor_at_ns': anchor_at,
+        'anchor_level': anchor_level,
+    }
+
+
+def detect_regression_breakout(inp: RecalcInput, candles: list[Candle],
+                               p_ref: float, tf_ns: int,
+                               channel: Optional[Channel] = None) -> dict:
+    """Scan raw candles for B, confirmation and full-return cancellation.
+
+    B is the first candle/time whose high/low crosses the active line. B.price
+    is the active boundary at the candle open, not the candle high/low.
+    Only a candle fully inside the active channel cancels B. Once cancelled,
+    the scan continues and can find the next first exit.
+
+    The returned dict always exists. A candidate is present when direction is
+    non-empty; confirmed is true when the 1/3 threshold was reached, or when
+    the minimum-channel-length TTL has elapsed while B is still pending.
+    cancelled tells the caller that a previously stored/candidate B was
+    invalidated.
+    """
+    channel = channel or inp.channel
+    if channel is None:
+        return {
+            'direction': '', 'break_idx': None, 'break_ts': 0,
+            'level': 0.0, 'confirm_ts': 0, 'out_ts': 0,
+            'confirmed': False, 'cancelled': False, 'threshold': 0.0,
+        }
+    threshold = inp.breakout_share * channel.width
+    stored = _stored_regression_breakout(channel)
+
+    direction: Optional[str] = None
+    break_idx: Optional[int] = None
+    level: Optional[float] = None
+    break_ts = 0
+    confirm_ts = 0
+    extreme: Optional[float] = None
+    cancelled = False
+    start_idx = 0
+    stored_idx: Optional[int] = None
+
+    if stored:
+        direction = stored['direction']
+        level = stored['level']
+        break_ts = stored['break_ts']
+        confirm_ts = stored['confirm_ts']
+        stored_idx = next(
+            (i for i, candle in enumerate(candles)
+             if int(candle.open_ns) == int(break_ts)), None)
+        if stored_idx is not None:
+            break_idx = stored_idx
+            start_idx = stored_idx
+        else:
+            start_idx = next(
+                (i for i, candle in enumerate(candles)
+                 if int(candle.open_ns) >= int(break_ts)), len(candles))
+
+    for i in range(start_idx, len(candles)):
+        candle = candles[i]
+        if candle.open_ns <= channel.opened_at_ns:
+            continue
+        high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
+        low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
+        upper = channel.upper_at(candle.open_ns, tf_ns)
+        lower = upper - channel.width
+
+        if direction is None:
+            up_pen = high_p - upper
+            down_pen = lower - low_p
+            if up_pen > 0.0 and down_pen <= 0.0:
+                direction, break_idx, level = 'up', i, upper
+                break_ts = int(candle.open_ns)
+                confirm_ts = 0
+                extreme = high_p
+            elif down_pen > 0.0 and up_pen <= 0.0:
+                direction, break_idx, level = 'down', i, lower
+                break_ts = int(candle.open_ns)
+                confirm_ts = 0
+                extreme = low_p
+            elif up_pen > 0.0 and down_pen > 0.0:
+                if up_pen >= down_pen:
+                    direction, break_idx, level = 'up', i, upper
+                    extreme = high_p
+                else:
+                    direction, break_idx, level = 'down', i, lower
+                    extreme = low_p
+                break_ts = int(candle.open_ns)
+                confirm_ts = 0
+            else:
+                continue
+            if direction == 'up':
+                if extreme - level > threshold:
+                    confirm_ts = int(candle.open_ns)
+            else:
+                if level - extreme > threshold:
+                    confirm_ts = int(candle.open_ns)
+            continue
+
+        # A fully-inside candle cancels B. The B candle itself is skipped.
+        if i != stored_idx:
+            if low_p >= lower and high_p <= upper:
+                cancelled = True
+                direction, break_idx, level = None, None, None
+                break_ts = 0
+                confirm_ts = 0
+                extreme = None
+                stored_idx = None
+                continue
+
+        if direction == 'up':
+            extreme = high_p if extreme is None else max(extreme, high_p)
+            if not confirm_ts and extreme - level > threshold:
+                confirm_ts = int(candle.open_ns)
+        else:
+            extreme = low_p if extreme is None else min(extreme, low_p)
+            if not confirm_ts and level - extreme > threshold:
+                confirm_ts = int(candle.open_ns)
+
+    # TTL: the minimum channel length is the second confirmation criterion.
+    # It applies only while the found B is still pending; an earlier full
+    # return has already cancelled it above.
+    if direction and break_ts and not confirm_ts and candles:
+        ttl_steps = max(int(inp.min_series or 0), 1)
+        ttl_ts = int(break_ts) + ttl_steps * tf_ns
+        if int(candles[-1].open_ns) >= ttl_ts:
+            confirm_ts = ttl_ts
+
+    return {
+        'direction': direction or '',
+        'break_idx': break_idx,
+        'break_ts': int(break_ts or 0),
+        'level': float(level or 0.0),
+        'confirm_ts': int(confirm_ts or 0),
+        'out_ts': int(confirm_ts or 0),
+        'confirmed': bool(direction and confirm_ts),
+        'cancelled': cancelled,
+        'threshold': threshold,
+    }
+
+
+def _find_breakout_building(inp: RecalcInput, direction: str,
+                            break_ts: int) -> Optional[Channel]:
+    found: Optional[Channel] = None
+    for candidate in inp.chain:
+        if candidate is None or candidate.state != const.STATE_BUILDING:
+            continue
+        if candidate.closed_at_ns is not None:
+            continue
+        if (candidate.breakout_at_ns == int(break_ts)
+                and candidate.breakout_direction == direction):
+            if found is None or candidate.id:
+                found = candidate
+    return found
+
+
+def _find_any_breakout_building(inp: RecalcInput,
+                                break_ts: int) -> Optional[Channel]:
+    found: Optional[Channel] = None
+    for candidate in inp.chain:
+        if candidate is None or candidate.state != const.STATE_BUILDING:
+            continue
+        if candidate.closed_at_ns is not None:
+            continue
+        if candidate.breakout_at_ns == int(break_ts):
+            if found is None or candidate.id:
+                found = candidate
+    return found
+
+
+def _regression_pinned_fit(candidate: Channel, candles: list[Candle],
+                           p_ref: float, leverage: float,
+                           tf_ns: int) -> bool:
+    """True when the pinned boundary contains all price from B_anchor onward."""
+    direction = candidate.breakout_direction
+    for candle in candles:
+        if candle.open_ns < candidate.opened_at_ns:
+            continue
+        high_p = pnl.pnl_price(candle.high, p_ref, leverage)
+        low_p = pnl.pnl_price(candle.low, p_ref, leverage)
+        upper = candidate.upper_at(candle.open_ns, tf_ns)
+        lower = upper - candidate.width
+        if direction == 'up':
+            if high_p > upper + EPS:
+                return False
+        else:
+            if low_p < lower - EPS:
+                return False
+    return True
+
+
+def build_from_regression_breakout(inp: RecalcInput, candles: list[Candle],
+                                   p_ref: float, tf_ns: int, event: dict,
+                                   base: Optional[Channel] = None
+                                   ) -> Optional[Channel]:
+    old = base or inp.channel
+    if old is None or not event or tf_ns <= 0:
+        return None
+    window = _regression_window(old, candles)
+    if window is None:
+        return None
+    direction = event['direction']
+    b0_ts = int(event['break_ts'])
+    b0_level = float(event['level'])
+    if direction not in ('up', 'down') or not b0_ts:
+        return None
+    confirm_ts = int(event.get('confirm_ts') or 0)
+    slope = _regression_slope_window(window, p_ref, inp.leverage)
+    max_width = const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS)
+
+    max_steps = int((b0_ts - int(old.opened_at_ns)) / tf_ns)
+    if max_steps < 1:
+        return None
+
+    for steps in range(1, max_steps + 1):
+        anchor_ts = b0_ts - steps * tf_ns
+        if direction == 'up':
+            anchor_level = old.upper_at(anchor_ts, tf_ns)
+            width = 0.0
+            for candle in window:
+                x = (candle.open_ns - anchor_ts) / tf_ns
+                line = anchor_level + slope * x
+                low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
+                width = max(width, line - low_p)
+            width = ceil_width(max(width, EPS))
+            channel = make_channel(anchor_ts, anchor_level, width, slope, inp)
+            fixed = 'upper'
+        else:
+            anchor_level = old.lower_at(anchor_ts, tf_ns)
+            width = 0.0
+            for candle in window:
+                x = (candle.open_ns - anchor_ts) / tf_ns
+                line = anchor_level + slope * x
+                high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
+                width = max(width, high_p - line)
+            width = ceil_width(max(width, EPS))
+            channel = make_channel(
+                anchor_ts, anchor_level + width, width, slope, inp)
+            fixed = 'lower'
+
+        expand_until = int(
+            confirm_ts + tf_ns
+            + const.BUILD_WIDTH_TIME_FACTOR * (confirm_ts - b0_ts))
+        candidate = replace(
+            channel,
+            confirm_at_ns=confirm_ts,
+            expand_until_ns=expand_until,
+            fixed_side=fixed,
+            width_limit=max(float(width), max_width),
+            breakout_at_ns=b0_ts,
+            breakout_level=b0_level,
+            breakout_direction=direction,
+            breakout_confirm_at_ns=confirm_ts,
+            breakout_anchor_at_ns=anchor_ts,
+            breakout_anchor_level=anchor_level,
+        )
+        if _regression_pinned_fit(
+                candidate, candles, p_ref, inp.leverage, tf_ns):
+            return candidate
+    return None
+
+
+
+def _try_regression_breakout(inp: RecalcInput, channel: Channel,
+                             candles: list[Candle], p_ref: float, tf_ns: int,
+                             event: dict,
+                             base: Optional[Channel] = None) -> RecalcResult:
+    base_channel = base or channel
+    close_id = (
+        base.id if (base is not None
+                    and base.state == const.STATE_BUILDING
+                    and base.id) else None)
+    candidate = build_from_regression_breakout(
+        inp, candles, p_ref, tf_ns, event, base=base_channel)
+    reason: Optional[str] = 'build_failed'
+    diag: dict = {}
+    if candidate is not None:
+        accepted, reason, diag = accept_channel(
+            inp, candidate, candles, p_ref, tf_ns, allow_shift=False)
+        if accepted is not None:
+            accepted = replace(
+                accepted, breakout_at_ns=0, breakout_level=0.0,
+                breakout_direction='', breakout_confirm_at_ns=0,
+                breakout_anchor_at_ns=0, breakout_anchor_level=0.0)
+            state = state_for(inp, accepted, candles, p_ref, tf_ns)
+            return _result(
+                inp, const.ACTION_NEW_CHANNEL, state['status'], None,
+                channel=accepted,
+                deactivate=channel.id,
+                parameters=state['parameters'],
+                diagnostics=state['diagnostics'],
+                last_out_ts=event.get('out_ts'),
+                closed_at_ns=accepted.opened_at_ns,
+                p_ref=p_ref,
+                pending_until_ns=0,
+                close_channel_id=close_id,
+                close_channel_at_ns=(
+                    accepted.opened_at_ns if close_id else None),
+                breakout=_breakout_payload(event, candidate))
+
+    state = state_for(inp, channel, candles, p_ref, tf_ns)
+    if diag:
+        state['diagnostics'].update(diag)
+    building = (replace(candidate, state=const.STATE_BUILDING)
+                if candidate is not None else None)
+    close_at = None
+    if close_id:
+        close_at = (int(candidate.opened_at_ns) if candidate is not None
+                    else int(event['break_ts']))
+    return _result(
+        inp, const.ACTION_NONE, const.STATUS_BUILDING_REFUSED, reason,
+        channel=building,
+        parameters=state['parameters'],
+        diagnostics=state['diagnostics'],
+        last_out_ts=event.get('out_ts'),
+        pending_until_ns=0,
+        close_channel_id=close_id,
+        close_channel_at_ns=close_at,
+        breakout=_breakout_payload(event, candidate),
+    )
+
+
+def build_from_regression_old_line(inp: RecalcInput, old: Channel,
+                                   candles: list[Candle], p_ref: float,
+                                   tf_ns: int, anchor_ns: int,
+                                   mode: str, direction: str,
+                                   building: Optional[Channel] = None
+                                   ) -> Optional[Channel]:
+    """Regression channel from the old line for stale/invalid rebuilds."""
+    if mode not in ('inside', 'outside') or direction not in ('up', 'down'):
+        return None
+    window = _regression_window(old, candles)
+    if window is None:
+        return None
+    if building is not None:
+        anchor_ns = int(building.opened_at_ns)
+        slope = float(building.slope)
+        width = float(building.width)
+    else:
+        anchor_ns = max(int(anchor_ns), int(old.opened_at_ns))
+        slope = _regression_slope_window(window, p_ref, inp.leverage)
+        width = 0.0
+    boundary = (old.upper_at(anchor_ns, tf_ns) if direction == 'up'
+                else old.lower_at(anchor_ns, tf_ns))
+    for candle in window:
+        x = (candle.open_ns - anchor_ns) / tf_ns
+        line = boundary + slope * x
+        high_p = pnl.pnl_price(candle.high, p_ref, inp.leverage)
+        low_p = pnl.pnl_price(candle.low, p_ref, inp.leverage)
+        if direction == 'up':
+            width = max(width, (high_p - line) if mode == 'outside'
+                        else (line - low_p))
+        else:
+            width = max(width, (line - low_p) if mode == 'outside'
+                        else (high_p - line))
+    max_width = const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS)
+    width = ceil_width(max(width, EPS))
+    if direction == 'up':
+        upper = boundary + width if mode == 'outside' else boundary
+    else:
+        upper = boundary if mode == 'outside' else boundary + width
+    channel = make_channel(anchor_ns, upper, width, slope, inp)
+    fixed = ('lower' if direction == 'up' and mode == 'outside'
+             else 'upper' if direction == 'up'
+             else 'upper' if mode == 'outside' else 'lower')
+    confirm_ts = int(candles[-1].open_ns)
+    expand_until = int(
+        confirm_ts + tf_ns
+        + const.BUILD_WIDTH_TIME_FACTOR * (confirm_ts - anchor_ns))
+    return replace(channel, confirm_at_ns=confirm_ts,
+                   expand_until_ns=expand_until, fixed_side=fixed,
+                   width_limit=max(float(width), max_width))
+
+
+def _rebuild_stale_regression(inp: RecalcInput, channel: Channel,
+                              candles: list[Candle], p_ref: float,
+                              tf_ns: int) -> RecalcResult:
+    anchor_ns, mode, direction = _rebuild_event(
+        inp, channel, candles, p_ref, tf_ns, stale=True)
+    building = _anchored_building(inp, channel, tf_ns, mode, direction)
+    if building is not None:
+        anchor_ns = int(building.opened_at_ns)
+    candidate = build_from_regression_old_line(
+        inp, channel, candles, p_ref, tf_ns,
+        anchor_ns, mode, direction, building)
+    if candidate is None:
+        return _result(
+            inp, const.ACTION_NONE, const.STATUS_INSUFFICIENT_DATA,
+            'stale_no_candidate', pending_until_ns=0)
+    accepted, reason, diag = accept_channel(
+        inp, candidate, candles, p_ref, tf_ns, allow_shift=False)
+    if accepted is not None:
+        state = state_for(inp, accepted, candles, p_ref, tf_ns)
+        return _result(
+            inp, const.ACTION_REBUILD, state['status'], 'stale_rebuild',
+            channel=accepted,
+            deactivate=channel.id,
+            parameters=state['parameters'],
+            diagnostics=state['diagnostics'],
+            closed_at_ns=accepted.opened_at_ns,
+            p_ref=p_ref)
+    state = state_for(inp, channel, candles, p_ref, tf_ns)
+    diagnostics = dict(state['diagnostics'])
+    diagnostics.update(diag or {})
+    diagnostics['stale'] = True
+    diagnostics['rebuild'] = reason
+    building = replace(candidate, state=const.STATE_BUILDING)
+    return _result(
+        inp, const.ACTION_NONE, const.STATUS_CHANNEL_INVALID,
+        'stale_rebuild_refused',
+        channel=building,
+        parameters=state['parameters'],
+        diagnostics=diagnostics)
+
+
+def _rebuild_invalid_regression(inp: RecalcInput, channel: Channel,
+                                candles: list[Candle], p_ref: float,
+                                tf_ns: int, state: dict) -> RecalcResult:
+    anchor_ns, mode, direction = _rebuild_event(
+        inp, channel, candles, p_ref, tf_ns, stale=False)
+    building = _anchored_building(inp, channel, tf_ns, mode, direction)
+    if building is not None:
+        anchor_ns = int(building.opened_at_ns)
+    candidate = build_from_regression_old_line(
+        inp, channel, candles, p_ref, tf_ns,
+        anchor_ns, mode, direction, building)
+    building_out: Optional[Channel] = None
+    if candidate is not None:
+        accepted, reason, diag = accept_channel(
+            inp, candidate, candles, p_ref, tf_ns, allow_shift=False)
+        if accepted is not None:
+            rebuilt = state_for(inp, accepted, candles, p_ref, tf_ns)
+            return _result(
+                inp, const.ACTION_REBUILD, rebuilt['status'], None,
+                channel=accepted,
+                deactivate=channel.id,
+                parameters=rebuilt['parameters'],
+                diagnostics=rebuilt['diagnostics'],
+                closed_at_ns=accepted.opened_at_ns,
+                p_ref=p_ref)
+        building_out = replace(candidate, state=const.STATE_BUILDING)
+    else:
+        reason = 'no_candidate'
+    diagnostics = dict(state['diagnostics'])
+    diagnostics['rebuild'] = reason
+    return _result(
+        inp, const.ACTION_NONE, const.STATUS_CHANNEL_INVALID,
+        'both sides below the breakeven threshold',
+        channel=building_out,
+        parameters=state['parameters'],
+        diagnostics=diagnostics)
+
+
+def _advance_regression(inp: RecalcInput, closed: list[Candle],
+                        raw: list[Candle], tf_ns: int) -> RecalcResult:
+    p_ref = float(inp.p_ref or 0.0)
+    if p_ref <= 0.0:
+        return _result(inp, const.ACTION_NONE,
+                       const.STATUS_INSUFFICIENT_DATA,
+                       'invalid normalization reference price')
+    channel = inp.channel
+    assert channel is not None
+    data = raw or closed
+
+    stale = _is_stale(channel, data, p_ref, inp.leverage, tf_ns,
+                      int(inp.stale_candles or 0))
+    active_state = state_for(inp, channel, data, p_ref, tf_ns)
+
+    building = max(
+        (c for c in inp.chain
+         if c is not None and c.state == const.STATE_BUILDING
+         and c.closed_at_ns is None),
+        key=lambda c: int(c.opened_at_ns), default=None)
+
+    # B must be processed before building expansion, stale and invalid:
+    # invalid/rebuild is the last resort and must not replace a live B point.
+    event = detect_regression_breakout(
+        inp, data, p_ref, tf_ns, channel=channel)
+    old_break_ts = int(channel.breakout_at_ns or 0)
+    old_direction = channel.breakout_direction or ''
+    new_break_ts = int(event['break_ts'] or 0)
+    new_direction = event['direction'] or ''
+    b_changed = (
+        new_break_ts != old_break_ts
+        or new_direction != old_direction
+        or (event['confirmed'] and
+            int(event['confirm_ts'] or 0)
+            != int(channel.breakout_confirm_at_ns or 0)))
+    b_cancelled = bool(old_break_ts) and (
+        not new_break_ts
+        or new_break_ts != old_break_ts
+        or new_direction != old_direction)
+
+    drop_building_id: Optional[int] = None
+    if b_cancelled and building is not None:
+        if (building.breakout_at_ns == old_break_ts
+                or building.opened_at_ns == old_break_ts):
+            drop_building_id = building.id
+
+    # Persist a pending or confirmed B and wait for confirmation. Do not let
+    # stale/invalid rebuild replace an active breakout point.
+    if new_break_ts and not event['confirmed']:
+        return _result(
+            inp, const.ACTION_NONE, active_state['status'], None,
+            parameters=active_state['parameters'],
+            diagnostics=active_state['diagnostics'],
+            pending_until_ns=0,
+            breakout=(_breakout_payload(event, channel) if b_changed else None),
+            cancel_breakout=False,
+            drop_building_id=drop_building_id,
+        )
+
+    # A confirmed B with no building: create the candidate. If a building
+    # already exists for this B, the normal building branch below handles it.
+    if new_break_ts and event['confirmed'] and building is None:
+        return _try_regression_breakout(
+            inp, channel, data, p_ref, tf_ns, event)
+
+    # If B was cancelled and there is no new B, clear it and let the candidate
+    # branch handle the rest. A full return removes the associated building.
+    if b_cancelled and new_break_ts == 0:
+        if drop_building_id is not None:
+            building = None
+        # An existing candidate still blocks stale/invalid rebuild; rebuild is
+        # the last resort only when neither B nor candidate remains.
+        if building is not None:
+            expanded = _expand_building(
+                inp, channel, building, data, p_ref, tf_ns)
+            if expanded is not building:
+                return _result(
+                    inp, const.ACTION_NONE, active_state['status'],
+                    'building expanded', channel=expanded,
+                    parameters=active_state['parameters'],
+                    diagnostics=active_state['diagnostics'],
+                    pending_until_ns=0,
+                    cancel_breakout=True,
+                    drop_building_id=drop_building_id,
+                )
+            return _result(
+                inp, const.ACTION_NONE, active_state['status'], None,
+                parameters=active_state['parameters'],
+                diagnostics=active_state['diagnostics'],
+                pending_until_ns=0,
+                cancel_breakout=True,
+                drop_building_id=drop_building_id,
+            )
+        if stale:
+            result = _rebuild_stale_regression(
+                inp, channel, data, p_ref, tf_ns)
+            return replace(
+                result, cancel_breakout=True,
+                drop_building_id=drop_building_id)
+        if not active_state['valid']:
+            result = _rebuild_invalid_regression(
+                inp, channel, data, p_ref, tf_ns, active_state)
+            return replace(
+                result, cancel_breakout=True,
+                drop_building_id=drop_building_id)
+        return _result(
+            inp, const.ACTION_NONE, active_state['status'], None,
+            parameters=active_state['parameters'],
+            diagnostics=active_state['diagnostics'],
+            pending_until_ns=0,
+            cancel_breakout=True,
+            drop_building_id=drop_building_id,
+        )
+
+    # A new B replacing an old B: remove the old candidate, then use the normal
+    # building branch or create the new candidate.
+    if b_changed and new_break_ts:
+        building = None if drop_building_id is not None else building
+
+    if building is not None:
+        expanded = _expand_building(
+            inp, channel, building, data, p_ref, tf_ns)
+        building_event = detect_regression_breakout(
+            inp, data, p_ref, tf_ns, channel=expanded)
+        if (building_event['confirmed']
+                and building_event['out_ts'] != inp.last_out_ts):
+            return _try_regression_breakout(
+                inp, channel, data, p_ref, tf_ns, building_event,
+                base=expanded)
+        if expanded is not building:
+            return _result(
+                inp, const.ACTION_NONE, active_state['status'],
+                'building expanded', channel=expanded,
+                parameters=active_state['parameters'],
+                diagnostics=active_state['diagnostics'],
+                pending_until_ns=0,
+                breakout=(_breakout_payload(event, channel) if b_changed else None),
+                drop_building_id=drop_building_id,
+            )
+
+    if b_changed and new_break_ts and event['confirmed']:
+        result = _try_regression_breakout(
+            inp, channel, data, p_ref, tf_ns, event)
+        if drop_building_id is not None:
+            result = replace(result, drop_building_id=drop_building_id)
+        return result
+
+    if building is None and stale:
+        return _rebuild_stale_regression(
+            inp, channel, data, p_ref, tf_ns)
+
+    if building is None and not active_state['valid']:
+        return _rebuild_invalid_regression(
+            inp, channel, data, p_ref, tf_ns, active_state)
+
+    return _result(inp, const.ACTION_NONE, active_state['status'], None,
+                   parameters=active_state['parameters'],
+                   diagnostics=active_state['diagnostics'],
+                   pending_until_ns=0,
+                   breakout=(_breakout_payload(event, channel) if b_changed else None),
+                   drop_building_id=drop_building_id)
 
 
 
@@ -751,7 +1541,8 @@ def recalc(inp: RecalcInput) -> RecalcResult:
                        'timeframe_seconds <= 0')
 
     tf_ns = inp.tf_seconds * 1_000_000_000
-    closed = closed_candles(inp.candles, inp.now_ns, inp.tf_seconds)
+    raw = sorted(inp.candles, key=lambda c: c.open_ns)
+    closed = closed_candles(raw, inp.now_ns, inp.tf_seconds)
     if not closed:
         return _result(inp, const.ACTION_NONE,
                        const.STATUS_INSUFFICIENT_DATA, 'no closed candles')
@@ -759,7 +1550,10 @@ def recalc(inp: RecalcInput) -> RecalcResult:
     if inp.channel is None or inp.p_ref is None:
         return _bootstrap(inp, closed, tf_ns)
 
+    if inp.channel_type == const.CHANNEL_TYPE_REGRESSION:
+        return _advance_regression(inp, closed, raw, tf_ns)
     return _advance(inp, closed, tf_ns)
+
 
 
 def _rebuild_anchor(inp: RecalcInput, channel: Channel,
@@ -804,6 +1598,8 @@ def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
         start_ns = confirm_ts + tf_ns
         end_ns = expand_until
     else:
+        if inp.channel_type == const.CHANNEL_TYPE_REGRESSION:
+            return building
         deadline: Optional[int] = None
         breakout = detect_breakout(inp, closed, p_ref, tf_ns)
         if breakout is not None and breakout['out_idx'] is not None:
@@ -848,7 +1644,13 @@ def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
                    confirm_at_ns=building.confirm_at_ns,
                    expand_until_ns=building.expand_until_ns,
                    fixed_side=building.fixed_side,
-                   width_limit=building.width_limit)
+                   width_limit=building.width_limit,
+                   breakout_at_ns=building.breakout_at_ns,
+                   breakout_level=building.breakout_level,
+                   breakout_direction=building.breakout_direction,
+                   breakout_confirm_at_ns=building.breakout_confirm_at_ns,
+                   breakout_anchor_at_ns=building.breakout_anchor_at_ns,
+                   breakout_anchor_level=building.breakout_anchor_level)
 
 
 
@@ -873,7 +1675,8 @@ def _advance(inp: RecalcInput, closed: list[Candle],
     # building: first expand width, then look for its own c0/c1.
     building = max(
         (c for c in inp.chain
-         if c is not None and c.state == const.STATE_BUILDING),
+         if c is not None and c.state == const.STATE_BUILDING
+         and c.closed_at_ns is None),
         key=lambda c: int(c.opened_at_ns), default=None)
     if building is not None:
         expanded = _expand_building(
@@ -940,6 +1743,10 @@ def _try_breakout(inp: RecalcInput, channel: Channel, closed: list[Candle],
                   base: Optional[Channel] = None) -> RecalcResult:
     """Handle a confirmed breakout, including build from build."""
     base_channel = base or channel
+    close_id = (
+        base.id if (base is not None
+                    and base.state == const.STATE_BUILDING
+                    and base.id) else None)
     candidate = build_from_breakout(
         inp, closed, p_ref, tf_ns, breakout, base=base_channel,
         anchor=inp.breakout_anchor)
@@ -959,13 +1766,27 @@ def _try_breakout(inp: RecalcInput, channel: Channel, closed: list[Candle],
                 last_out_ts=breakout['out_ts'],
                 closed_at_ns=accepted.opened_at_ns,
                 p_ref=p_ref,
-                pending_until_ns=0)
+                pending_until_ns=0,
+                close_channel_id=close_id,
+                close_channel_at_ns=(
+                    accepted.opened_at_ns if close_id else None))
 
     state = state_for(inp, channel, closed, p_ref, tf_ns)
     if diag:
         state['diagnostics'].update(diag)
     building = (replace(candidate, state=const.STATE_BUILDING)
                 if candidate is not None else None)
+
+    close_at = None
+    if close_id:
+        if candidate is not None:
+            close_at = int(candidate.opened_at_ns)
+        else:
+            start = (breakout['break_idx']
+                     + const.BREAKOUT_FIRST_POINT_OFFSET)
+            close_at = int(
+                closed[max(start, 0)].open_ns
+                if breakout['break_idx'] < len(closed) else 0)
 
     pending_until = 0
     last_out_ts = int(breakout['out_ts'])
@@ -976,7 +1797,10 @@ def _try_breakout(inp: RecalcInput, channel: Channel, closed: list[Candle],
         parameters=state['parameters'],
         diagnostics=state['diagnostics'],
         last_out_ts=last_out_ts,
-        pending_until_ns=pending_until)
+        pending_until_ns=pending_until,
+        close_channel_id=close_id,
+        close_channel_at_ns=close_at)
+
 
 
 
@@ -1000,6 +1824,8 @@ def _anchored_building(inp: RecalcInput, old: Channel, tf_ns: int,
     found: Optional[Channel] = None
     for candidate in inp.chain:
         if candidate is None or candidate.state != const.STATE_BUILDING:
+            continue
+        if candidate.closed_at_ns is not None:
             continue
         if candidate.opened_at_ns < old.opened_at_ns:
             continue

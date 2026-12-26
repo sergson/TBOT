@@ -2,6 +2,7 @@
 # Copyright (c) 2026 sergson (https://github.com/sergson)
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
+# v 0.6.0
 
 import asyncio
 import math
@@ -439,9 +440,9 @@ class SignalManager:
           - On entry (non reduce-only) `uv_eff` is raised until one quantum
             covers BOTH the exchange min_cost and min_amount constraints.
             The bumped value is persisted so the UI shows the effective number.
-          - On reduce_only the value is never bumped; if `placed` is below
-            the exchange minimum the call returns None (scale_impossible),
-            and the grid receives a zero-fill.
+          - On reduce_only the value is never bumped; the amount is rounded
+            up to exchange precision/min so reduce-only can close the full
+            remaining position.
           - `max_scale` guards against runaway: `uv_eff` (final, after the
             precision bump) must not exceed `unit_volume * max_scale`.
 
@@ -501,14 +502,16 @@ class SignalManager:
             placed = _floor_step(raw, precision)
             return float(raw), float(placed)
 
-        # --- reduce_only: no bump, reject if below the exchange minimum ---
+        # --- reduce_only: round up; excess is harmless because reduce-only ---
         if self.plan.get('reduce_only'):
             raw = (rate * unit_volume / ref_price
                    if unit_volume_mode == 'quote' else rate * unit_volume)
-            placed = _floor_step(raw, precision)
+            placed = _ceil_step(raw, precision)
             if placed <= 0:
                 return None
             if min_amount and placed < min_amount:
+                placed = _ceil_step(float(min_amount), precision)
+            if placed <= 0:
                 return None
             return (float(placed), float(raw), float(unit_volume))
 
@@ -634,7 +637,7 @@ class SignalManager:
             if market_type == 'futures':
                 if self.plan.get('reduce_only'):
                     # Reduce-only close does not require additional margin.
-                    required = buffer_quote
+                    required = 0.0
                 else:
                     required = placed * ref_price / max(om.leverage, 1) + buffer_quote
             else:
@@ -1065,6 +1068,38 @@ class SignalManager:
         # sanity: 0 < frac <= 0.5 (prevents closing half the plan via a "market" order)
         return max(0.0, min(0.5, v))
 
+    def _is_full_close_signal(self) -> bool:
+        sig = self.plan.get('signal_number')
+        return bool(self.plan.get('is_panic') or (
+            sig in (-1, -2) and not self.plan.get('signal_smart')))
+
+    def _normalize_reduce_amount(self, amount: float) -> float:
+        try:
+            amount = float(amount)
+        except (TypeError, ValueError):
+            return 0.0
+        if amount <= 0.0:
+            return 0.0
+        market = getattr(self, '_cached_market', None) or {}
+        precision = (market.get('precision') or {}).get('amount')
+        limits = market.get('limits') or {}
+        min_amount = (limits.get('amount') or {}).get('min')
+        out = _ceil_step(amount, precision)
+        if min_amount and out < min_amount:
+            out = _ceil_step(float(min_amount), precision)
+        return max(0.0, float(out))
+
+    @staticmethod
+    def _is_amount_error(err: str) -> bool:
+        text = (err or '').lower()
+        return ('minimum amount' in text
+                or 'amount precision' in text
+                or 'min amount' in text
+                or 'minimum cost' in text
+                or 'min cost' in text
+                or 'notional' in text
+                or 'invalidorder' in text)
+
     async def _force_complete_feedback(self):
         """Synthetic full-close feedback for the grid.
 
@@ -1137,7 +1172,8 @@ class SignalManager:
 
         return net
 
-    async def _maybe_market_close_remainder(self) -> bool:
+    async def _maybe_market_close_remainder(
+            self, force_market: bool = False) -> bool:
         """Close the remainder with a 'reduce-only' market order.
 
         Trigger: actual exchange net position (via _probe_net_position),
@@ -1206,8 +1242,8 @@ class SignalManager:
                 await self._force_complete_feedback()
                 return True
 
-            # Large remaining — too costly for market-close
-            if remaining > threshold:
+            # Large remaining — only skip market-close when not forced.
+            if remaining > threshold and not force_market:
                 self.logger.warning(
                     f"{self._log_prefix()} market-close: remaining="
                     f"{remaining:.8f} > threshold={threshold:.8f} — "
@@ -1221,7 +1257,13 @@ class SignalManager:
                 f"{attempt + 1}/{MAX_MARKET_CLOSE_ATTEMPTS}: "
                 f"remaining={remaining:.8f} <= threshold={threshold:.8f}")
 
-            row = self._new_attempt(amount_placed=remaining)
+            order_amount = self._normalize_reduce_amount(remaining)
+            if order_amount <= 0.0:
+                self.current_order = original_order
+                await self._force_complete_feedback()
+                return True
+
+            row = self._new_attempt(amount_placed=order_amount)
             row.write({
                 'price_requested': self.last_bid or self.last_ask,
                 'last_sync_ns': self.get_time_ns(),
@@ -1229,7 +1271,7 @@ class SignalManager:
 
             try:
                 order = await self.bot.order_manager.create_market_order(
-                    side, remaining,
+                    side, order_amount,
                     self.plan['position_id'], self.plan['signal_number'],
                     row.attempt_n,
                     reduce_only=True)
@@ -1567,7 +1609,34 @@ class SignalManager:
             return True
 
         total = self._total_filled()
-        amount = float(self.plan['amount_placed']) - total
+        if self.plan.get('reduce_only'):
+            amount = float(self.plan.get('amount_requested') or 0.0) - total
+            if self._is_full_close_signal():
+                net = await self._probe_net_position()
+                if net is not None:
+                    expected_sign = 1 if self.plan['side'] == 'sell' else -1
+                    if abs(net) <= 1e-12:
+                        self.logger.warning(
+                            f"{self._log_prefix()} reduce-only close: "
+                            f"exchange flat — force-complete feedback")
+                        await self._force_complete_feedback()
+                        if self.reorder_task and not self.reorder_task.done():
+                            self.reorder_task.cancel()
+                        return False
+                    if net * expected_sign < -1e-12:
+                        self.logger.error(
+                            f"{self._log_prefix()} reduce-only close: "
+                            f"exchange position sign {net} does not match "
+                            f"close side {self.plan['side']} — "
+                            f"force-completing feedback only")
+                        await self._force_complete_feedback()
+                        if self.reorder_task and not self.reorder_task.done():
+                            self.reorder_task.cancel()
+                        return False
+                    amount = abs(net)
+            amount = self._normalize_reduce_amount(amount)
+        else:
+            amount = float(self.plan['amount_placed']) - total
         if amount <= 0:
             return True
 
@@ -1657,6 +1726,18 @@ class SignalManager:
                 'reject_reason_raw': err_str[:255],
                 'last_sync_ns': self.get_time_ns(),
             })
+            if (self.plan.get('reduce_only')
+                    and self._is_full_close_signal()
+                    and self._is_amount_error(err_str)):
+                self.logger.warning(
+                    f"{self._log_prefix()} close amount rejected by "
+                    f"precision/min rules — switching to actual remainder")
+                closed = await self._maybe_market_close_remainder(
+                    force_market=True)
+                if closed:
+                    if self.reorder_task and not self.reorder_task.done():
+                        self.reorder_task.cancel()
+                    return False
             if reason == FailReason.RATE_LIMIT:
                 await asyncio.sleep(1.0)
             #breaker
@@ -2058,35 +2139,20 @@ class SignalManager:
         state = self.current_order.exchange_state
         if state in TERMINAL_STATES:
             if self.plan.get('reduce_only') and not self.plan.get('is_panic'):
-                filled_amt = float(self.current_order.amount_filled or 0)
-                req_amt = float(self.plan.get('amount_requested') or 0.0)
                 placed = float(self.plan['amount_placed'] or 0.0)
-
-                # NEW: zero-fill canceled/expired reduce-only —
-                # probe the exchange; if flat, force-complete. Otherwise
-                # leave as zero-fill canceled so grid retries.
-                if state in ('canceled', 'expired') and filled_amt == 0:
-                    net = await self._probe_net_position()
-                    if (net is not None
-                            and abs(net) <= max(1e-12, placed * 1e-9)):
-                        self.logger.warning(
-                            f"{self._log_prefix()} zero-fill {state} "
-                            f"reduce-only, exchange flat — "
-                            f"force-complete feedback")
-                        await self._force_complete_feedback()
-                        self._cleanup()
-                        return
-
-                # Partial close: canceled/expired with fill OR
-                # 'filled' below request — Binance caps reduce-only to the
-                # real position size but still reports executedQty ==
-                # amount_placed.
-                partial_close = (
-                        state in ('canceled', 'expired')
-                        or (state == 'filled' and req_amt > 0
-                            and filled_amt < req_amt * (1 - REL_TOL)))
-                if partial_close and filled_amt > 0:
-                    closed = await self._maybe_market_close_remainder()
+                total_filled = self._total_filled()
+                net = await self._probe_net_position()
+                if (net is not None
+                        and abs(net) <= max(1e-12, placed * 1e-9)):
+                    self.logger.warning(
+                        f"{self._log_prefix()} {state} reduce-only close, "
+                        f"exchange flat — force-complete feedback")
+                    await self._force_complete_feedback()
+                    self._cleanup()
+                    return
+                if total_filled > 0:
+                    closed = await self._maybe_market_close_remainder(
+                        force_market=self._is_full_close_signal())
                     if closed:
                         self._cleanup()
                         return

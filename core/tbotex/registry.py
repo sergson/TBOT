@@ -7,6 +7,7 @@
 # This software is for educational purposes only. Use at your own risk.
 #
 #public registry (TBOTEX_PROVIDERS).
+#v 0.6.0
 
 from typing import Dict, List, Optional, Tuple
 from .protocol import TbotexFactory

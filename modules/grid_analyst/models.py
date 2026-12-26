@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """grid_analyst bot: lifecycle, storage, inter-bot contracts.
 
@@ -36,6 +37,12 @@ COLLECTOR_MAPPING = {
     'candles': ['candles', 'ohlcv'],
     'market_info': ['market_info', 'market_context'],
 }
+
+SIDE_SOURCE_MAPPING = {
+    'grid_parameters': ['grid_parameters', 'analyst_parameters',
+                        'grid_params'],
+}
+SIDE_SOURCE_RETRY_NS = 30 * 1_000_000_000
 
 # How many last closed candles to write to price history (for the card).
 PRICE_HISTORY_POINTS = 300
@@ -75,6 +82,12 @@ class AnalystChannels(Model):
     expand_until_ns = Integer()
     fixed_side = Char()
     width_limit = Float()
+    breakout_at_ns = Integer()
+    breakout_level = Float()
+    breakout_direction = Char()
+    breakout_confirm_at_ns = Integer()
+    breakout_anchor_at_ns = Integer()
+    breakout_anchor_level = Float()
     valid = Boolean(default=True)
     invalid_reason = Char()
 
@@ -210,6 +223,11 @@ class GridAnalystBot(BaseBot):
         self.store = AnalystStore(self.env)
         self._collector_handle = None
         self._collector_id: Optional[int] = None
+        self._side_source_handle = None
+        self._side_source_bound_id: Optional[int] = None
+        self._side_source_retry_at_ns = 0
+        self._side_source_payload: Optional[dict] = None
+        self._side_source_status = const.SOURCE_STATUS_NONE
         self._market_info_cache: tuple = (0, None)
 
         self._tf_seconds = int(self.config.get('timeframe_seconds') or 0)
@@ -224,8 +242,10 @@ class GridAnalystBot(BaseBot):
         'collector_bot_id', 'leverage', 'averaging_strategy',
         'max_averaging_count', 'breakeven_pnl', 'breakout_share',
         'min_series_length', 'center_shift_limit',
-        'stale_candles',
+        'stale_candles', 'channel_type',
         'poll_interval_sec', 'history_limit', 'history_trim_share',
+        'edge_dead_zone', 'long_zone_upper', 'short_zone_lower',
+        'side_source_bot_id', 'side_logic_long', 'side_logic_short',
     )
 
     @classmethod
@@ -264,6 +284,7 @@ class GridAnalystBot(BaseBot):
             'recalculated_at_ns': snapshot['recalculated_at_ns'],
             'generation': snapshot['generation'],
             'channel_id': snapshot['channel_id'],
+            'channel_slope': snapshot.get('channel_slope'),
             'timeframe': self.config.get('timeframe'),
             'timeframe_seconds': int(
                 self.config.get('timeframe_seconds') or 0),
@@ -320,17 +341,28 @@ class GridAnalystBot(BaseBot):
             except asyncio.CancelledError:
                 pass
             self.task = None
+        self._side_source_handle = None
+        self._side_source_bound_id = None
+        self._side_source_payload = None
+        self._side_source_status = const.SOURCE_STATUS_NONE
         update_bot_status(self.bot_id, "stopped")
         self.logger.info("grid_analyst stopped")
 
     async def on_config_updated(self):
         """Config save: reload and recalculate immediately."""
         previous_collector = self.config.get('collector_bot_id')
+        previous_source = self.config.get('side_source_bot_id')
         self.config = get_bot_config(self.bot_id) or {}
         if str(previous_collector) != str(self.config.get('collector_bot_id')):
             self._collector_handle = None
             if not await self._connect_collector():
                 return
+        if str(previous_source) != str(self.config.get('side_source_bot_id')):
+            self._side_source_handle = None
+            self._side_source_bound_id = None
+            self._side_source_retry_at_ns = 0
+            self._side_source_payload = None
+            self._side_source_status = const.SOURCE_STATUS_NONE
         self._last_closed_ts = 0
         await self._recalc_once(force=True)
 
@@ -526,6 +558,74 @@ class GridAnalystBot(BaseBot):
             f"chain, generation {generation}")
 
     # ------------------------------------------------------------------
+    # Side source analyst (same exchange mechanism as a grid consumer)
+    # ------------------------------------------------------------------
+    async def _ensure_side_source_handle(self, source_id: int) -> bool:
+        if (self._side_source_handle is not None
+                and self._side_source_bound_id == source_id):
+            return True
+        self._side_source_handle = None
+        self._side_source_bound_id = None
+        try:
+            await self.setup_exchange(source_id, SIDE_SOURCE_MAPPING)
+            self._side_source_handle = self.get_exchange(source_id)
+            self._side_source_bound_id = source_id
+            self._side_source_retry_at_ns = 0
+            if self._side_source_handle is None:
+                self._side_source_retry_at_ns = (
+                    self.get_time_ns() + SIDE_SOURCE_RETRY_NS)
+                return False
+            self.logger.info(f"side source analyst #{source_id} connected")
+            return True
+        except Exception as e:
+            self._side_source_handle = None
+            self._side_source_bound_id = None
+            self._side_source_retry_at_ns = (
+                self.get_time_ns() + SIDE_SOURCE_RETRY_NS)
+            self.logger.warning(
+                f"side source analyst #{source_id} not available: {e}")
+            return False
+
+    async def _refresh_side_source(self, params: dict) -> None:
+        source_id = params.get('side_source_bot_id')
+        if not source_id:
+            self._side_source_payload = None
+            self._side_source_status = const.SOURCE_STATUS_NONE
+            return
+        now = self.get_time_ns()
+        if (self._side_source_retry_at_ns > now
+                and self._side_source_handle is None):
+            self._side_source_payload = None
+            self._side_source_status = const.SOURCE_STATUS_UNAVAILABLE
+            return
+        if (self._side_source_handle is None
+                or self._side_source_bound_id != source_id):
+            if not await self._ensure_side_source_handle(source_id):
+                self._side_source_payload = None
+                self._side_source_status = const.SOURCE_STATUS_UNAVAILABLE
+                return
+        try:
+            payload = await self._side_source_handle.get('grid_parameters')
+        except Exception as e:
+            self.logger.warning(
+                f"side source #{source_id} get grid_parameters: {e}")
+            self._side_source_handle = None
+            self._side_source_bound_id = None
+            self._side_source_retry_at_ns = now + SIDE_SOURCE_RETRY_NS
+            self._side_source_payload = None
+            self._side_source_status = const.SOURCE_STATUS_UNAVAILABLE
+            return
+        if (not isinstance(payload, dict)
+                or not payload.get('recalculated_at_ns')):
+            self._side_source_payload = None
+            self._side_source_status = const.SOURCE_STATUS_UNAVAILABLE
+            return
+        self._side_source_payload = payload
+        self._side_source_status = (
+            const.SOURCE_STATUS_STALE if payload.get('stale')
+            else const.SOURCE_STATUS_OK)
+
+    # ------------------------------------------------------------------
     # Recalculation
     # ------------------------------------------------------------------
     async def _recalc_once(self, force: bool = False):
@@ -571,7 +671,58 @@ class GridAnalystBot(BaseBot):
             self._set_status(const.STATUS_GEOMETRY_IMPOSSIBLE, str(e))
             return
 
+        await self._refresh_side_source(params)
         generation = int(self.config.get('_normalization_generation') or 1)
+
+        if (live is not None and not new_closed
+                and params.get('channel_type')
+                == const.CHANNEL_TYPE_REGRESSION):
+            active = self.store.active_channel()
+            p_ref = float(
+                self.config.get('_norm_reference_price') or 0.0) or None
+            if active is not None and p_ref:
+                chain = self.store.chain(generation)
+                result = channels.recalc(channels.RecalcInput(
+                    now_ns=now_ns,
+                    candles=candles,
+                    channel=active,
+                    p_ref=p_ref,
+                    leverage=params['leverage'],
+                    strategy=params['strategy'],
+                    max_count=params['max_count'],
+                    breakeven_pnl=params['breakeven_pnl'],
+                    edge_dead_zone=params['edge_dead_zone'],
+                    long_zone_upper=params['long_zone_upper'],
+                    short_zone_lower=params['short_zone_lower'],
+                    generation=generation,
+                    tf_seconds=tf_seconds,
+                    chain=chain,
+                    breakout_share=params['breakout_share'],
+                    min_series=params['min_series'],
+                    center_shift=params['center_shift'],
+                    last_out_ts=int(
+                        self.config.get('_last_breakout_out_ts') or 0),
+                    stale_candles=params['stale_candles'],
+                    confirm_candles=int(params['min_series'])
+                                    + int(params['center_shift']) + 1,
+                    pending_until_ns=int(
+                        self.config.get('_breakout_pending_until_ns') or 0),
+                    breakout_anchor=self._valid_live_anchor(
+                        active, generation),
+                    channel_type=params['channel_type'],
+                ))
+                if (result.action != const.ACTION_NONE
+                        or (result.channel is not None
+                            and result.channel.state
+                            == const.STATE_BUILDING)
+                        or result.breakout is not None
+                        or result.cancel_breakout):
+                    self._apply_result(
+                        result, closed, last_closed_ts, now_ns, params)
+                    params = self._read_params()
+                    generation = int(
+                        self.config.get('_normalization_generation') or 1)
+                    self.store.mark_stale(False)
 
         if new_closed:
             self._maybe_renormalize(params)
@@ -588,6 +739,9 @@ class GridAnalystBot(BaseBot):
                 strategy=params['strategy'],
                 max_count=params['max_count'],
                 breakeven_pnl=params['breakeven_pnl'],
+                edge_dead_zone=params['edge_dead_zone'],
+                long_zone_upper=params['long_zone_upper'],
+                short_zone_lower=params['short_zone_lower'],
                 generation=generation,
                 tf_seconds=tf_seconds,
                 chain=chain,
@@ -601,6 +755,7 @@ class GridAnalystBot(BaseBot):
                 pending_until_ns=int(
                     self.config.get('_breakout_pending_until_ns') or 0),
                 breakout_anchor=self._valid_live_anchor(active, generation),
+                channel_type=params['channel_type'],
             ))
             self._apply_result(result, closed, last_closed_ts, now_ns, params)
             self.store.mark_stale(False)
@@ -740,6 +895,9 @@ class GridAnalystBot(BaseBot):
             strategy=params['strategy'],
             max_count=params['max_count'],
             breakeven_pnl=params['breakeven_pnl'],
+            edge_dead_zone=params['edge_dead_zone'],
+            long_zone_upper=params['long_zone_upper'],
+            short_zone_lower=params['short_zone_lower'],
             generation=generation,
             tf_seconds=tf_seconds,
             chain=self.store.chain(generation),
@@ -753,10 +911,16 @@ class GridAnalystBot(BaseBot):
             pending_until_ns=int(
                 self.config.get('_breakout_pending_until_ns') or 0),
             breakout_anchor=self._live_anchor,
+            channel_type=params['channel_type'],
         )
         state = channels.state_for(
             inp, active, closed, p_ref, tf_ns, live=live)
-        new_params = state['parameters']
+        new_params = channels.apply_side_source(
+            state['parameters'], self._side_source_payload,
+            self._side_source_status,
+            params.get('side_source_bot_id'),
+            params.get('side_logic_long'),
+            params.get('side_logic_short'))
         old = self.store.parameters_snapshot()
         threshold = abs(float(params['breakeven_pnl'])) / 3.0
         significant = self._params_changed(old, new_params, threshold)
@@ -764,6 +928,7 @@ class GridAnalystBot(BaseBot):
         recalc_ts = now_ns if (significant or old_recalc <= 0) else old_recalc
         self.store.upsert_parameters(
             recalc_ts, active.id, new_params, generation)
+        self._publish_side_diag(new_params)
         self._save_prices([], p_ref, live=live)
         self._update_live_anchor(
             active, new_params, live, p_ref, tf_ns, generation)
@@ -790,14 +955,44 @@ class GridAnalystBot(BaseBot):
             raise ValueError('breakeven_pnl must be >= 0')
 
         def _num(key, default):
+            value = self.config.get(key)
+            if value is None or value == '':
+                value = default
             try:
-                return float(self.config.get(key) or default)
+                return float(value)
             except (TypeError, ValueError):
                 return float(default)
 
         stale_candles = int(_num('stale_candles',
                                  const.DEFAULT_STALE_CANDLES))
         stale_candles = max(0, min(stale_candles, 100))
+        channel_type = (self.config.get('channel_type')
+                        or const.DEFAULT_CHANNEL_TYPE)
+        if channel_type not in const.CHANNEL_TYPES:
+            raise ValueError(f'unknown channel_type {channel_type!r}')
+
+        edge_dead_zone = max(0.0, min(0.4, _num(
+            'edge_dead_zone', const.DEFAULT_EDGE_DEAD_ZONE)))
+        long_zone_upper = max(0.0, min(0.7, _num(
+            'long_zone_upper', const.DEFAULT_LONG_ZONE_UPPER)))
+        short_zone_lower = max(0.3, min(1.0, _num(
+            'short_zone_lower', const.DEFAULT_SHORT_ZONE_LOWER)))
+
+        raw_source = self.config.get('side_source_bot_id')
+        source_bot_id = None
+        if raw_source not in (None, '', 'None'):
+            try:
+                source_bot_id = int(float(raw_source))
+            except (TypeError, ValueError):
+                source_bot_id = None
+            if source_bot_id is not None and source_bot_id <= 0:
+                source_bot_id = None
+        logic_long = self.config.get('side_logic_long') or const.LOGIC_AND
+        if logic_long not in const.LOGIC_OPS:
+            logic_long = const.LOGIC_AND
+        logic_short = self.config.get('side_logic_short') or const.LOGIC_AND
+        if logic_short not in const.LOGIC_OPS:
+            logic_short = const.LOGIC_AND
 
         return {
             'leverage': leverage,
@@ -811,12 +1006,22 @@ class GridAnalystBot(BaseBot):
             'center_shift': int(_num('center_shift_limit',
                                      const.DEFAULT_CENTER_SHIFT)),
             'stale_candles': stale_candles,
+            'channel_type': channel_type,
+            'edge_dead_zone': edge_dead_zone,
+            'long_zone_upper': long_zone_upper,
+            'short_zone_lower': short_zone_lower,
+            'side_source_bot_id': source_bot_id,
+            'side_logic_long': logic_long,
+            'side_logic_short': logic_short,
         }
 
     def _apply_result(self, result, closed: List[Candle], last_closed_ts: int,
                       now_ns: int, params: dict):
         channel_id: Optional[int] = None
         active = self.store.active_channel()
+        if result.close_channel_id and result.close_channel_at_ns:
+            self.store.close_channel(
+                result.close_channel_id, result.close_channel_at_ns)
 
         if result.accepted and result.channel is not None:
             if result.deactivate_channel_id:
@@ -853,10 +1058,25 @@ class GridAnalystBot(BaseBot):
         if result.reason == const.REASON_BREAKOUT_TIMEOUT:
             self.store.drop_building_channels(int(result.generation))
 
+        if result.drop_building_id:
+            self.store.drop_building_channel(int(result.drop_building_id))
+
+        if result.cancel_breakout and active is not None:
+            self.store.clear_breakout(active.id)
+        elif result.breakout is not None and active is not None:
+            self.store.update_breakout(active.id, result.breakout)
+
         if result.action == const.ACTION_NEW_CHANNEL:
             self._clear_live_anchor()
+        final_params = channels.apply_side_source(
+            result.parameters, self._side_source_payload,
+            self._side_source_status,
+            params.get('side_source_bot_id'),
+            params.get('side_logic_long'),
+            params.get('side_logic_short'))
         self.store.upsert_parameters(
-            now_ns, channel_id, result.parameters, result.generation)
+            now_ns, channel_id, final_params, result.generation)
+        self._publish_side_diag(final_params)
         self._save_prices(closed, result.p_ref)
 
         patch = {
@@ -886,6 +1106,31 @@ class GridAnalystBot(BaseBot):
             self.logger.debug(
                 f"recalc status={result.status} reason={result.reason}")
 
+
+    def _publish_side_diag(self, parameters: dict):
+        diag = {}
+        for side in ('long', 'short'):
+            row = parameters.get(side) or {}
+            diag[side] = {
+                'own_allowed': bool(row.get('own_allowed',
+                                            row.get('allowed'))),
+                'own_deny_reason': row.get('own_deny_reason',
+                                           row.get('deny_reason')),
+                'source_allowed': bool(row.get('source_allowed')),
+                'source_status': (row.get('source_status')
+                                  or const.SOURCE_STATUS_NONE),
+                'source_logic': (row.get('source_logic')
+                                 or const.DEFAULT_SOURCE_LOGIC),
+                'source_bot_id': row.get('source_bot_id'),
+            }
+        if diag == self.config.get('_side_source_diag'):
+            return
+        patch = {'_side_source_diag': diag}
+        try:
+            update_bot_config(self.bot_id, patch)
+            self.config.update(patch)
+        except Exception as e:
+            self.logger.debug(f"persisting side source diag failed: {e}")
 
     def _save_prices(self, closed: List[Candle], p_ref: float,
                      live: Optional[Candle] = None):
@@ -1002,6 +1247,11 @@ class GridAnalystBot(BaseBot):
         self._last_recalc_ns = int(self.config.get('_last_recalc_ns') or 0)
         self._live_anchor = self.config.get('_live_breakout_anchor')
         self._market_info_cache = (0, None)
+        self._side_source_handle = None
+        self._side_source_bound_id = None
+        self._side_source_retry_at_ns = 0
+        self._side_source_payload = None
+        self._side_source_status = const.SOURCE_STATUS_NONE
 
     def _set_status(self, status: str, reason: Optional[str] = None):
         changed = (status != self._last_status

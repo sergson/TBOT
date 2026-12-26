@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 import json
 import os
@@ -20,6 +21,8 @@ from core.database import get_all_bots, get_bot_config, DBSQLite3
 from .models import PANIC_SIGNAL_NUMBER
 from core.logger import perf_logger
 import time
+
+SINGLE_MODE = True
 
 logger = perf_logger.get_logger("grid_bot_ui", "analytics")
 
@@ -92,7 +95,8 @@ def prepare_config_for_save(raw_config: dict) -> dict:
 
     # RadioItems → int 0/1; legacy Checklist → list.
     numeric_fields = ['leverage', 'max_averaging_count', 'smart_averaging_count',
-                      'poll_interval_sec', 'execution_timeout_sec', 'execution_reserve_sec']
+                      'poll_interval_sec', 'execution_timeout_sec',
+                      'analyst_close_steps']
     numeric_fields.extend(['history_days', 'history_positions_limit'])
     for f in numeric_fields:
         if f in cleaned and cleaned[f] not in (None, ''):
@@ -102,6 +106,12 @@ def prepare_config_for_save(raw_config: dict) -> dict:
                 # Keeping the original value is a better strategy
                 # than silently dropping the save.
                 pass
+
+    try:
+        cleaned['analyst_close_steps'] = max(
+            1, min(1000, int(float(cleaned.get('analyst_close_steps') or 10))))
+    except (TypeError, ValueError):
+        cleaned['analyst_close_steps'] = 10
 
     _sm = cleaned.get('smart_averaging_count')
     _mx = cleaned.get('max_averaging_count')
@@ -135,13 +145,13 @@ def prepare_config_for_save(raw_config: dict) -> dict:
         try:
             ratio = float(cleaned.pop('execution_reserve_ratio'))
         except (TypeError, ValueError):
-            ratio = 1 / 3
+            ratio = 1 / 10
         try:
             timeout = int(cleaned.get('execution_timeout_sec', 0) or 0)
         except (TypeError, ValueError):
             timeout = 0
         if timeout > 0:
-            cleaned['execution_reserve_sec'] = int(timeout * ratio)
+            cleaned['execution_reserve_sec'] = round(timeout * ratio, 6)
         else:
             cleaned['execution_reserve_sec'] = 0
 
@@ -189,7 +199,8 @@ def form_component(current_bot_id=None):
     poll_interval_sec = 30
     execution_timeout_sec = 0
     recalc_strategy = "recalc_grid"
-    execution_reserve_ratio = 1 / 3
+    execution_reserve_ratio = 1 / 10
+    analyst_close_steps = 10
     close_dust_fraction = 0.02
 
     editing = current_bot_id is not None
@@ -209,16 +220,17 @@ def form_component(current_bot_id=None):
             close_pnl = cfg.get('close_pnl', close_pnl)
             liquidation_pnl = cfg.get('liquidation_pnl', liquidation_pnl)
             poll_interval_sec = cfg.get('poll_interval_sec', poll_interval_sec)
-            execution_timeout_sec = cfg.get('execution_timeout_sec', execution_timeout_sec)
+            execution_timeout_sec = cfg.get('execution_timeout_sec', execution_timeout_sec) if not SINGLE_MODE else 0
             recalc_strategy = cfg.get('recalc_strategy', recalc_strategy)
             execution_reserve_sec = cfg.get('execution_reserve_sec', 0)
+            analyst_close_steps = cfg.get('analyst_close_steps', analyst_close_steps)
             if execution_timeout_sec > 0:
                 ratio = execution_reserve_sec / execution_timeout_sec
                 #select the nearest permissible share
-                available_ratios = [0.1, 1 / 7, 1 / 3, 0.5]
+                available_ratios = [0.01, 0.02, 0.1, 1 / 7, 1 / 3, 0.5]
                 execution_reserve_ratio = min(available_ratios, key=lambda x: abs(x - ratio))
             else:
-                execution_reserve_ratio = 1 / 3
+                execution_reserve_ratio = 1 / 10
             close_dust_fraction = float(
                 cfg.get('close_dust_fraction', close_dust_fraction) or 0.01)
 
@@ -255,6 +267,14 @@ def form_component(current_bot_id=None):
             style=ui_compact.HELP_STYLE,
         ),
         input_field(
+            {"type": "grid-field", "field": "analyst_close_steps"},
+            "Analyst close reduction steps (poll intervals)",
+            type="number", value=analyst_close_steps,
+            min=1, max=1000, step=1, inline=True,
+            help_text="Number of poll intervals to reduce close_pnl to "
+                      "breakeven while the active side stays denied."
+        ),
+        input_field(
             {"type": "grid-field", "field": "leverage"},
             "Leverage",
             type="number", min=1, max=500, value=leverage,inline=True
@@ -273,7 +293,7 @@ def form_component(current_bot_id=None):
         input_field(
             {"type": "grid-field", "field": "averaging_threshold_pnl"},
             "Averaging Threshold PNL (%)",
-            type="number", value=averaging_threshold_pnl, min=1, step=1, inline=True
+            type="number", value=averaging_threshold_pnl, min=0, step="any", inline=True
         ),
         input_field(
             {"type": "grid-field", "field": "max_averaging_count"},
@@ -288,17 +308,17 @@ def form_component(current_bot_id=None):
         input_field(
             {"type": "grid-field", "field": "breakeven_pnl"},
             "PNL at which price stop-loss stops moving into loss (Break‑even PNL %)",
-            type="number", value=breakeven_pnl, min=0, step=0.01, inline=True
+            type="number", value=breakeven_pnl, min=0, step="any", inline=True
         ),
         input_field(
             {"type": "grid-field", "field": "close_pnl"},
             "Target close PNL (must be ≥ Break‑even) %",
-            type="number", value=close_pnl, min=0.01, step=0.01, inline=True
+            type="number", value=close_pnl, min=0, step="any", inline=True
         ),
         input_field(
             {"type": "grid-field", "field": "liquidation_pnl"},
             "Liquidation PNL (%)",
-            type="number", value=liquidation_pnl, min=1, step=1, inline=True
+            type="number", value=liquidation_pnl, min=0, step="any", inline=True
         ),
         dropdown_field(
             {"type": "grid-field", "field": "liquidation_order_type"},
@@ -330,12 +350,15 @@ def form_component(current_bot_id=None):
             "Interval between checks of signal generation conditions, main cycle pause (seconds)",
             type="number", value=poll_interval_sec, min=10, max=3600, inline=True
         ),
-        #Single mode
-        #input_field(
-        #    {"type": "grid-field", "field": "execution_timeout_sec"},
-        #    "Signal lifetime; after this time unexecuted signal triggers recalculation strategy (seconds)",
-        #    type="number", value=execution_timeout_sec, min=0, max=3600, inline=True
-        #),
+        input_field(
+			{"type": "grid-field", "field": "execution_timeout_sec"},
+			"Signal lifetime; after this time unexecuted signal triggers recalculation strategy (seconds)",
+			type="number",
+			value=execution_timeout_sec,
+			min=0,
+			max=3600,
+			inline=True
+			) if not SINGLE_MODE else None,
         dropdown_field(
             {"type": "grid-field", "field": "recalc_strategy"},
             "Signal Recalc Strategy",
@@ -367,6 +390,8 @@ def form_component(current_bot_id=None):
             {"type": "grid-field", "field": "execution_reserve_ratio"},
             "Signal look-ahead window (how early grid creates signals)",
             options=[
+                {"label": "Minimal (1/100 of timeout) — earliest signals", "value": 1 / 100},
+                {"label": "Very small (1/50) — early signals", "value": 1 / 50},
                 {"label": "Small (1/10 of timeout) — only very fast moves", "value": 1 / 10},
                 {"label": "Medium (1/7) — balanced", "value": 1 / 7},
                 {"label": "Large (1/3) — eager, may create false signals", "value": 1 / 3},
@@ -889,6 +914,30 @@ def build_history_figure(bot_id: int, config: dict, relayout_store: dict) -> go.
 
     return fig
 
+def _build_grid_settings_preview(bot_id, config):
+    return graphics.info_panel([
+        ("Collector",
+         f"{config.get('collector_bot_id')} "
+         f"(table: {config.get('collector_table', 'auto')})"),
+        ("Analyst", str(config.get('analyst_bot_id') or '—')),
+        ("Grid",
+         f"Leverage {config.get('leverage')} | "
+         f"Strategy {config.get('averaging_strategy')} | "
+         f"Threshold {config.get('averaging_threshold_pnl')}% | "
+         f"Max avg {config.get('max_averaging_count')} | "
+         f"Smart avg {config.get('smart_averaging_count')}"),
+        ("PNL",
+         f"Break-even {config.get('breakeven_pnl')}% | "
+         f"Close {config.get('close_pnl')}% | "
+         f"Liq {config.get('liquidation_pnl')}%"),
+        ("Loop",
+         f"Poll {config.get('poll_interval_sec')}s | "
+         f"Timeout {config.get('execution_timeout_sec')}s | "
+         f"Recalc {config.get('recalc_strategy')} | "
+         f"Reserve {config.get('execution_reserve_sec')}s"),
+        ("", _render_position_consistency(bot_id)),
+    ])
+
 # ----------------------------------------------------------------------
 # F-grid.9.2: position consistency indicator
 # ----------------------------------------------------------------------
@@ -976,28 +1025,10 @@ def render_grid_block(bot_id: int, config: dict, relayout_store: dict):
     deals_container = html.Div(id={'type': 'deals-container', 'index': bot_id})
     pos_store = dcc.Store(id={'type': 'deals-pos-store', 'index': bot_id}, data={'position_id': None})
 
-    settings_preview = graphics.info_panel([
-        ("Collector",
-         f"{config.get('collector_bot_id')} "
-         f"(table: {config.get('collector_table', 'auto')})"),
-        ("Analyst", str(config.get('analyst_bot_id') or '—')),
-        ("Grid",
-         f"Leverage {config.get('leverage')} | "
-         f"Strategy {config.get('averaging_strategy')} | "
-         f"Threshold {config.get('averaging_threshold_pnl')}% | "
-         f"Max avg {config.get('max_averaging_count')} | "
-         f"Smart avg {config.get('smart_averaging_count')}"),
-        ("PNL",
-         f"Break-even {config.get('breakeven_pnl')}% | "
-         f"Close {config.get('close_pnl')}% | "
-         f"Liq {config.get('liquidation_pnl')}%"),
-        ("Loop",
-         f"Poll {config.get('poll_interval_sec')}s | "
-         f"Timeout {config.get('execution_timeout_sec')}s | "
-         f"Recalc {config.get('recalc_strategy')} | "
-         f"Reserve {config.get('execution_reserve_sec')}s"),
-        ("", _render_position_consistency(bot_id)),
-    ])
+    settings_preview = html.Div(
+        _build_grid_settings_preview(bot_id, config),
+        id={'type': 'grid-settings-preview', 'index': bot_id},
+    )
 
     title_text = f"#{bot_id} Grid Bot  ←  Collector Bot #{config.get('collector_bot_id')}"
 
@@ -1059,6 +1090,19 @@ class GridTypeMeta:
 
     @staticmethod
     def register_callbacks(app, bot_manager, loop):
+        # ------------------ Info panel update -----------------
+        @app.callback(
+            Output({'type': 'grid-settings-preview', 'index': MATCH}, 'children'),
+            Input('global-interval', 'n_intervals'),
+            State({'type': 'grid-settings-preview', 'index': MATCH}, 'id'),
+        )
+        def update_grid_settings_preview(n, preview_id):
+            bot_id = preview_id['index']
+            config = get_bot_config(bot_id)
+            if not config:
+                return no_update
+            return _build_grid_settings_preview(bot_id, config)
+
         # ------------------ Main chart update -----------------
         @app.callback(
             Output({'type': 'grid-graph', 'index': MATCH}, 'figure'),

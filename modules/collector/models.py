@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 import asyncio
 
@@ -557,6 +558,7 @@ class CollectorBot(BaseBot):
         self.logger.info(
             f"Collector bot {self.bot_id} starting with config: {self.config}")
 
+        timeout_streak = 0
         while self.running:
             if self.config_dirty:
                 # on_config_updated handles its own exceptions internally
@@ -603,9 +605,22 @@ class CollectorBot(BaseBot):
                         fetch_limit = candles_limit
                     else:
                         fetch_limit = 5
-                    self.initial_load_done = True
                 else:
                     fetch_limit = 5
+                    try:
+                        last_rows = candle_manager.search(
+                            [], order='timestamp DESC', limit=1)
+                        if last_rows:
+                            last_ts = int(last_rows[0].timestamp or 0)
+                            now_ns = self.get_time_ns()
+                            step_ns = int(fetch_interval_sec) * 1_000_000_000
+                            if last_ts > 0 and now_ns > last_ts and step_ns > 0:
+                                missed = (now_ns - last_ts) // step_ns
+                                fetch_limit = int(min(
+                                    candles_limit, max(5, missed + 5)))
+                    except Exception as e:
+                        self.logger.warning(
+                            f"Cannot calculate candle gap for {symbol}: {e}")
 
                 candles = await self._broker_handle.get(
                     "get_ohlcv",
@@ -615,11 +630,14 @@ class CollectorBot(BaseBot):
                     timeframe=timeframe,
                     limit=fetch_limit,
                 )
+                timeout_streak = 0
                 if not candles:
+                    self.initial_load_done = True
                     await asyncio.sleep(self.fetch_interval)
                     continue
 
                 self._upsert_candles(candle_manager, candles)
+                self.initial_load_done = True
 
                 count = candle_manager.search_count([])
                 if count > candles_limit * 1.1:
@@ -631,6 +649,14 @@ class CollectorBot(BaseBot):
 
                 self.logger.info(f"Processed candles for {symbol}")
 
+            except asyncio.TimeoutError:
+                timeout_streak += 1
+                delay = (2, 5, 15, 30, 60)[min(timeout_streak - 1, 4)]
+                self.logger.warning(
+                    f"Collector slow loop timeout for {symbol} {timeframe} "
+                    f"(streak={timeout_streak}); retrying in {delay}s")
+                await asyncio.sleep(delay)
+                continue
             except Exception as e:
                 self.logger.error(
                     f"Error in collector loop: {e}", exc_info=True)
@@ -935,13 +961,13 @@ class CollectorBot(BaseBot):
 
         mode_change = (old_fast != new_fast)
         if mode_change:
-            self.logger.error(
+            self.logger.warning(
                 f"Timeframe {old_tf!r} → {new_tf!r} switches "
                 f"{'WS→REST' if old_fast else 'REST→WS'} mode — "
                 f"restart required; stopping. On next start() the candle "
                 f"table will be dropped and history reloaded.")
         else:
-            self.logger.error(
+            self.logger.warning(
                 f"Timeframe {old_tf!r} → {new_tf!r} within "
                 f"{'fast' if new_fast else 'slow'} mode — "
                 f"restart required; stopping. On next start() the candle "

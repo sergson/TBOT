@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """Constants of the grid_analyst calculation layer.
 
@@ -12,7 +13,7 @@ here are their defaults and all private module constants.
 """
 
 # --- Windows ------------------------------------------------------------
-W_PROV_STEPS = 20        # first-channel bootstrap window, closed candles
+W_PROV_STEPS = 15        # first-channel bootstrap window, closed candles
 STATS_WINDOW = 300       # overlap statistics window (~6·τ at τ=50)
 FORWARD_WINDOW = 5       # a candle is compared with the next five present ones
 FETCH_LIMIT = 500        # how many candles are requested from the collector
@@ -27,6 +28,21 @@ REASON_BREAKOUT_TIMEOUT = 'breakout_confirmation_timeout'
 # 3 x (t(c1) - t(c0)) as the width-growth window.
 MAX_BUILD_WIDTH_FACTOR = 3
 BUILD_WIDTH_TIME_FACTOR = 3
+
+# Breakout construction offsets.
+BREAKOUT_FIRST_POINT_OFFSET = -1  # first point: one candle before breakout
+BREAKOUT_CONFIRM_OFFSET = 3       # confirmation is not earlier than c0 + 3
+BREAKOUT_WIDTH_TAIL = 3           # width window ends at c1 + 3
+
+# Channel construction types.
+CHANNEL_TYPE_ZIGZAG = 'ZigZag'
+CHANNEL_TYPE_REGRESSION = 'Regression'
+CHANNEL_TYPES = (CHANNEL_TYPE_ZIGZAG, CHANNEL_TYPE_REGRESSION)
+DEFAULT_CHANNEL_TYPE = CHANNEL_TYPE_ZIGZAG
+REGRESSION_WINDOW_DIVISOR = 7
+REGRESSION_MIN_WINDOW = 5
+# Half of the initial bootstrap window. Used when the active channel is short.
+REGRESSION_FALLBACK_WINDOW = max(REGRESSION_MIN_WINDOW, W_PROV_STEPS // 2)
 
 # --- Weights ------------------------------------------------------------
 RECENCY_TAU = 50         # recency constant: weight halves every 50 candles
@@ -47,6 +63,35 @@ DEFAULT_STRATEGY = 'equal'
 DEFAULT_LEVERAGE = 10.0
 DEFAULT_MAX_COUNT = 10
 DEFAULT_BREAKEVEN = 1.5
+
+# --- Side availability zones (share of channel width) -------------------
+DEFAULT_EDGE_DEAD_ZONE = 0.10
+DEFAULT_LONG_ZONE_UPPER = 0.70
+DEFAULT_SHORT_ZONE_LOWER = 0.30
+
+# --- Source-analyst logic ----------------------------------------------
+LOGIC_AND = 'and'
+LOGIC_OR = 'or'
+LOGIC_NOT = 'not'
+LOGIC_XOR = 'xor'
+LOGIC_OPS = (LOGIC_AND, LOGIC_OR, LOGIC_NOT, LOGIC_XOR)
+DEFAULT_SOURCE_LOGIC = LOGIC_AND
+
+SOURCE_STATUS_NONE = 'none'
+SOURCE_STATUS_OK = 'source_ok'
+SOURCE_STATUS_UNAVAILABLE = 'source_unavailable'
+SOURCE_STATUS_STALE = 'source_stale'
+SOURCE_STATUS_LABELS = {
+    SOURCE_STATUS_NONE: 'no source',
+    SOURCE_STATUS_OK: 'source ok',
+    SOURCE_STATUS_UNAVAILABLE: 'source unavailable',
+    SOURCE_STATUS_STALE: 'source stale',
+}
+
+REASON_PRICE_DEAD_ZONE = 'price_in_edge_dead_zone'
+REASON_PRICE_OUTSIDE_LONG_ZONE = 'price_outside_long_zone'
+REASON_PRICE_OUTSIDE_SHORT_ZONE = 'price_outside_short_zone'
+REASON_SOURCE_LOGIC_DENIED = 'source_logic_denied'
 
 # --- Channel states -----------------------------------------------------
 STATE_ACTIVE = 'active'

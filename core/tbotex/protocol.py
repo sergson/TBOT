@@ -8,6 +8,7 @@
 #
 # All methods are optional at runtime — a provider only has to implement
 # the subset that OrderManager / ExchangeWebSocket actually call.
+# v 0.6.0
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 

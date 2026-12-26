@@ -3,6 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """Calculation layer contracts: candle, channel, input and recalculation result.
 
@@ -49,6 +50,12 @@ class Channel:
     expand_until_ns: int = 0
     fixed_side: str = ''
     width_limit: float = 0.0
+    breakout_at_ns: int = 0
+    breakout_level: float = 0.0
+    breakout_direction: str = ''
+    breakout_confirm_at_ns: int = 0
+    breakout_anchor_at_ns: int = 0
+    breakout_anchor_level: float = 0.0
 
     # ---- geometry at a point in time ----
     def upper_at(self, ts_ns: int, tf_ns: int) -> float:
@@ -87,6 +94,10 @@ class RecalcInput:
     confirm_candles: int = 0            # 0 -> min_series + center_shift + 1
     pending_until_ns: int = 0           # active breakout confirmation window
     breakout_anchor: Optional[dict] = None  # live-c0: {ts_ns, level, direction, ...}
+    channel_type: str = const.DEFAULT_CHANNEL_TYPE
+    edge_dead_zone: float = const.DEFAULT_EDGE_DEAD_ZONE
+    long_zone_upper: float = const.DEFAULT_LONG_ZONE_UPPER
+    short_zone_lower: float = const.DEFAULT_SHORT_ZONE_LOWER
 
 
 @dataclass(frozen=True)
@@ -104,7 +115,12 @@ class RecalcResult:
     diagnostics: dict = field(default_factory=dict)
     last_out_ts: int = 0
     closed_at_ns: Optional[int] = None
+    close_channel_id: Optional[int] = None
+    close_channel_at_ns: Optional[int] = None
     pending_until_ns: int = 0           # NEW: confirmation window
+    breakout: Optional[dict] = None       # pending/confirmed B to persist
+    cancel_breakout: bool = False         # clear the active B point
+    drop_building_id: Optional[int] = None
 
     @property
     def accepted(self) -> bool:

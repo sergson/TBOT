@@ -3,10 +3,11 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
+# v 0.6.0
 
 """Broker service: connection carousel, REST worker, WS workers.
 
-Contract (plan v8 §3.1):
+Contract:
   * ConnectionKey/ConnectionInfo/ConnectionCarousel — stable object per
     (key, key_id); reconnect mutates client inside, subscribers preserved.
   * RequestCarousel.submit async -> RESTResponse.

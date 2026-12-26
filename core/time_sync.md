@@ -1,4 +1,5 @@
 # TimeSyncService — the physics of precise time and the adaptive colony of NTP filters
+# v 0.6.0
 
 A module for precise NTP-based time synchronization. The architecture is a **competitive colony of filters** with consensus and a **PI clock model** (anchor + rate) for external consumers.
 

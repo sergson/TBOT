@@ -26,6 +26,7 @@
 # and raises priority to ABOVE_NORMAL.
 # If you see the following anomalies: NTP rounds take 30/60/120/240 seconds instead of 4 in the log
 # — check: Windows version (10 1709+ required) and whether enterprise policy blocks it.
+# v 0.6.0
 
 import os
 import sys

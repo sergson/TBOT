@@ -1,7 +1,7 @@
 # modules/collector/__manifest__.py
 {
     'name': 'Collector',
-    'version': '0.5.9',
+    'version': '0.6.0',
     'description': 'Data collector bot that fetches and stores OHLCV data from cryptocurrency exchanges.',
     'author': 'sergson',
     'license': 'GPL-3.0',
