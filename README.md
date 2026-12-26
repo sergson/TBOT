@@ -748,7 +748,7 @@ The registry merges classes and preserves the original name. `super()` continues
 ## Requirements
 
 ```
-dash[async]
+dash
 plotly
 pandas
 ccxt
@@ -756,7 +756,6 @@ aiohttp
 cryptography
 ```
 
-- `ntplib` is listed in `requirements.txt` for historical reasons; the NTP client in `core/time_sync.py` is implemented with raw `socket` and `struct` and does not import `ntplib`.
 - `ccxt.pro` is used by `modules/broker/lib/broker_service.py` and ships as part of `ccxt` in recent releases.
 
 ## ⚠️ Disclaimer (repeat)
