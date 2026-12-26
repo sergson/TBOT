@@ -696,13 +696,12 @@ Changing env vars requires a process restart.
 `requirements.txt` currently lists:
 
 ```
-dash[async]>=2.0.0
+dash>=2.9.0
 plotly>=5.0.0
-pandas>=1.3.0
-ccxt>=4.0.0
-aiohttp>=3.8.0
-ntplib>=0.4.0
-pytest>=9.1.1
+pandas>=2.1.1
+ccxt>=4.0.10
+aiohttp>=3.9.0
+cryptography>=42.0.0
 ```
 
 **Missing optional but required dependencies:**
