@@ -223,6 +223,17 @@ For each side (`long`, `short`):
 - `liquidation_pnl`;
 - `breakeven_pnl`.
 
+Side targets use the effective slope `β·β_tf`; centrality applies to
+both overlap and slope:
+
+```text
+T_long  = (O_down + β·β_tf)·c − D
+T_short = (O_up   − β·β_tf)·c − D
+```
+
+`beta_tf` defaults to `1.0`, range `0..10`, step `0.1`. It affects side
+targets and raw-target validity, not channel geometry.
+
 ### 7.1 Price-position zones
 
 Use price position:
@@ -422,6 +433,7 @@ The bot card contains:
 | `averaging_strategy` | `equal` / `sum_prev` / `double` / `triple` |
 | `max_averaging_count` | grid levels |
 | `breakeven_pnl` | minimum acceptable side target |
+| `beta_tf` | slope multiplier β_tf in side targets; default `1.0`, range `0..10`, step `0.1` |
 | `channel_type` | `ZigZag` / `Regression` |
 | `breakout_share` | breakout threshold as a fraction of `W` |
 | `min_series_length` | candles required for acceptance |

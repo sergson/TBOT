@@ -98,6 +98,7 @@ class RecalcInput:
     edge_dead_zone: float = const.DEFAULT_EDGE_DEAD_ZONE
     long_zone_upper: float = const.DEFAULT_LONG_ZONE_UPPER
     short_zone_lower: float = const.DEFAULT_SHORT_ZONE_LOWER
+    beta_tf: float = const.DEFAULT_BETA_TF
 
 
 @dataclass(frozen=True)

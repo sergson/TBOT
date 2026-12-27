@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """Constants of the grid_analyst calculation layer.
 
@@ -46,7 +46,7 @@ REGRESSION_FALLBACK_WINDOW = max(REGRESSION_MIN_WINDOW, W_PROV_STEPS // 2)
 
 # --- Weights ------------------------------------------------------------
 RECENCY_TAU = 50         # recency constant: weight halves every 50 candles
-CENTRALITY_MIN = 0.3     # below the threshold a candle is excluded from statistics
+CENTRALITY_MIN = 0.01    # below the threshold a candle is excluded from statistics
 MIN_CENTRAL_CANDLES = 10 # "too little data" threshold by candles
 MIN_PAIRS = 10           # "too little data" threshold by pairs
 
@@ -63,6 +63,7 @@ DEFAULT_STRATEGY = 'equal'
 DEFAULT_LEVERAGE = 10.0
 DEFAULT_MAX_COUNT = 10
 DEFAULT_BREAKEVEN = 1.5
+DEFAULT_BETA_TF = 1.0        # slope multiplier β_tf in side targets
 
 # --- Side availability zones (share of channel width) -------------------
 DEFAULT_EDGE_DEAD_ZONE = 0.10

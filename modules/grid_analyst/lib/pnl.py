@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """Normalization, centrality, side targets, strategy drawdown, affinity.
 
@@ -134,27 +134,21 @@ def liquidation_level(width: float, drawdown: float) -> float:
 # §3.6 Side targets and the validity invariant
 # ----------------------------------------------------------------------
 def side_targets(o_up: float, o_down: float, beta: float, drawdown: float,
-                 c: float) -> tuple[float, float]:
-    """`T_long = O_down·c + β − D`, `T_short = O_up·c − β − D`."""
-    return (o_down * c + beta - drawdown,
-            o_up * c - beta - drawdown)
+                 c: float, beta_tf: float = 1.0) -> tuple[float, float]:
+    """`T_long = (O_down + β·β_tf)·c − D`, `T_short = (O_up − β·β_tf)·c − D`."""
+    return ((o_down + beta * beta_tf) * c - drawdown,
+            (o_up - beta * beta_tf) * c - drawdown)
 
 
 def raw_targets(o_up: float, o_down: float, beta: float,
-                drawdown: float) -> tuple[float, float]:
+                drawdown: float, beta_tf: float = 1.0) -> tuple[float, float]:
     """`T^raw_side = T_side(c=1) at p=0.5` — validity invariant (not exposed)."""
-    return side_targets(o_up, o_down, beta, drawdown, 1.0)
+    return side_targets(o_up, o_down, beta, drawdown, 1.0, beta_tf)
 
 
 def channel_valid(raw_long: float, raw_short: float, breakeven: float) -> bool:
     """A channel is valid while at least one side yields PNL above the threshold."""
     return max(raw_long, raw_short) > breakeven
-
-
-def side_allowed(target: float, breakeven: float, c: float) -> bool:
-    """Side admissibility: target not below the threshold and price not at the channel edge."""
-    return target >= breakeven and c >= const.CENTRALITY_MIN
-
 
 # ----------------------------------------------------------------------
 # Helper: mean pnl and position drawdown by actual weights (for tests and diagnostics)

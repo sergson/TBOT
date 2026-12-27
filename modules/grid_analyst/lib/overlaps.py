@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """Shadow overlap statistics (§3.2 of plan v11, revision).
 
@@ -85,8 +85,9 @@ def compute_overlaps(
     p_ref: float,
     leverage: float,
     bounds_at: Callable[[int], Optional[tuple[float, float]]],
-    window: int = const.STATS_WINDOW,
+    edge_dead_zone: float = const.CENTRALITY_MIN,
     centrality_min: float = const.CENTRALITY_MIN,
+    window: int = const.STATS_WINDOW,
     min_pairs: int = const.MIN_PAIRS,
 ) -> Overlaps:
     """Full-shadow overlap statistics.
@@ -96,9 +97,11 @@ def compute_overlaps(
     (`width <= 0`) and to filter candles at channel edges by the
     centrality of the shadow midpoint `(H + L) / 2`.
 
-    `centrality_min` comes from `const.CENTRALITY_MIN`; pass `0.0`
+    `centrality_flor` comes from `const.CENTRALITY_MIN` and edge_dead_zone; pass `0.0`
     to disable the filter (e.g. for diagnostic purposes).
     """
+
+    centrality_floor = max(centrality_min, edge_dead_zone)
     if not candles or not p_ref:
         return EMPTY
 
@@ -118,10 +121,10 @@ def compute_overlaps(
         if low_p > high_p:
             low_p, high_p = high_p, low_p
 
-        if centrality_min > 0.0:
+        if centrality_floor > 0.0:
             mid_p = (low_p + high_p) / 2.0
             position = pnl.price_position(mid_p, lower_pnl, width)
-            if pnl.centrality(position) < centrality_min:
+            if pnl.centrality(position) < centrality_floor:
                 continue
 
         prepared.append((low_p, high_p))

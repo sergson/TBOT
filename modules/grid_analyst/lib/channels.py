@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """Pure state machine for the trading channel chain (§3.4-3.9, §3.12 of plan v11).
 
@@ -155,7 +155,7 @@ def _overlaps(inp: RecalcInput, channel: Optional[Channel],
               tf_ns: int) -> overlaps.Overlaps:
     resolver = chain_resolver(inp.chain, channel, tf_ns)
     return overlaps.compute_overlaps(
-        closed, p_ref, inp.leverage, resolver)
+        closed, p_ref, inp.leverage, resolver, inp.edge_dead_zone)
 
 
 # ----------------------------------------------------------------------
@@ -166,9 +166,9 @@ def build_parameters(inp: RecalcInput, channel: Channel, o_up: float,
                      low_sample: bool) -> tuple[dict, dict]:
     """Side sets in contract terms + diagnostics for the card."""
     t_long, t_short = pnl.side_targets(
-        o_up, o_down, channel.slope, channel.drawdown, c)
+        o_up, o_down, channel.slope, channel.drawdown, c, inp.beta_tf)
     raw_long, raw_short = pnl.raw_targets(
-        o_up, o_down, channel.slope, channel.drawdown)
+        o_up, o_down, channel.slope, channel.drawdown, inp.beta_tf)
     geo = geometry_ok(channel)
     # NEW: a geometrically impossible channel cannot be "valid",
     # otherwise B6 would report ok with A <= 0 / Q <= 0
@@ -806,12 +806,14 @@ def _breakout_payload(event: Optional[dict],
 def detect_regression_breakout(inp: RecalcInput, candles: list[Candle],
                                p_ref: float, tf_ns: int,
                                channel: Optional[Channel] = None) -> dict:
-    """Scan raw candles for B, confirmation and full-return cancellation.
+    """Scan raw candles for B, confirmation and return-past-line cancellation.
 
     B is the first candle/time whose high/low crosses the active line. B.price
     is the active boundary at the candle open, not the candle high/low.
-    Only a candle fully inside the active channel cancels B. Once cancelled,
-    the scan continues and can find the next first exit.
+    For an up breakout, B is cancelled when a later candle closes below the
+    broken upper line; for a down breakout, when it closes above the broken
+    lower line. The B candle itself is skipped. Once cancelled, the scan
+    continues and can find the next first exit.
 
     The returned dict always exists. A candidate is present when direction is
     non-empty; confirmed is true when the 1/3 threshold was reached, or when
@@ -896,9 +898,15 @@ def detect_regression_breakout(inp: RecalcInput, candles: list[Candle],
                     confirm_ts = int(candle.open_ns)
             continue
 
-        # A fully-inside candle cancels B. The B candle itself is skipped.
+        # A close back across the broken line cancels B.
+        # The B candle itself is skipped.
         if i != stored_idx:
-            if low_p >= lower and high_p <= upper:
+            close_p = pnl.pnl_price(candle.close, p_ref, inp.leverage)
+            returned = (
+                (direction == 'up' and close_p < upper - EPS)
+                or (direction == 'down' and close_p > lower + EPS)
+            )
+            if returned:
                 cancelled = True
                 direction, break_idx, level = None, None, None
                 break_ts = 0
@@ -1415,7 +1423,7 @@ def _advance_regression(inp: RecalcInput, closed: list[Candle],
 
 
 # ----------------------------------------------------------------------
-# Acceptance: min_series coverage and validity (§3.5, §3.6)
+# Acceptance: geometry and raw-target validity
 # ----------------------------------------------------------------------
 def _inside_count(channel: Channel, closed: list[Candle], p_ref: float,
                   leverage: float, tf_ns: int, min_series: int) -> int:
@@ -1521,7 +1529,8 @@ def accept_channel(inp: RecalcInput, channel: Channel, closed: list[Candle],
     }
     stats = _overlaps(inp, fitted, closed, p_ref, tf_ns)
     raw_long, raw_short = pnl.raw_targets(
-        stats.upper, stats.lower, fitted.slope, fitted.drawdown)
+        stats.upper, stats.lower, fitted.slope, fitted.drawdown,
+        inp.beta_tf)
     diagnostics.update({
         'upper_overlap': stats.upper,
         'lower_overlap': stats.lower,
@@ -1534,7 +1543,7 @@ def accept_channel(inp: RecalcInput, channel: Channel, closed: list[Candle],
 
 
 def recalc(inp: RecalcInput) -> RecalcResult:
-    """One recalculation (§3.12 of plan v11)."""
+    """One recalculation (В§3.12 of plan v11)."""
     if inp.tf_seconds <= 0:
         return _result(inp, const.ACTION_NONE,
                        const.STATUS_UNSUPPORTED_TIMEFRAME,

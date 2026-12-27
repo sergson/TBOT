@@ -389,7 +389,7 @@ class AnalystStore:
             self.env.conn.commit()
 
     def upsert_building_channel(self, channel: Channel,
-                                reason: Optional[str] = None) -> None:
+                                reason: Optional[str] = None) -> int:
         """One row per anchor; one bootstrap candidate.
 
         Bootstrap has no active channel yet, so it must update its single
@@ -412,7 +412,7 @@ class AnalystStore:
                 records[0].write(values)
                 if len(records) > 1:
                     records[1:].unlink()
-                return
+                return int(records[0].id)
 
         records = manager.search([
             ('state', '=', const.STATE_BUILDING),
@@ -421,8 +421,9 @@ class AnalystStore:
         ], limit=1)
         if records:
             records[0].write(values)
-        else:
-            manager.create([values])
+            return int(records[0].id)
+        created = manager.create([values])
+        return int(created[0].id) if created else 0
 
     def drop_bootstrap_channels(self, generation: int) -> int:
         """Remove the temporary bootstrap candidate once active exists."""

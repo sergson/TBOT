@@ -66,6 +66,7 @@ def form_component(current_bot_id=None):
     strategy = const.DEFAULT_STRATEGY
     max_count = const.DEFAULT_MAX_COUNT
     breakeven = const.DEFAULT_BREAKEVEN
+    beta_tf = const.DEFAULT_BETA_TF
     channel_type = const.DEFAULT_CHANNEL_TYPE
     edge_dead_zone = const.DEFAULT_EDGE_DEAD_ZONE
     long_zone_upper = const.DEFAULT_LONG_ZONE_UPPER
@@ -83,6 +84,7 @@ def form_component(current_bot_id=None):
         strategy = config.get('averaging_strategy', strategy)
         max_count = config.get('max_averaging_count', max_count)
         breakeven = config.get('breakeven_pnl', breakeven)
+        beta_tf = config.get('beta_tf', beta_tf)
         channel_type = config.get('channel_type', channel_type)
         edge_dead_zone = config.get('edge_dead_zone', edge_dead_zone)
         long_zone_upper = config.get('long_zone_upper', long_zone_upper)
@@ -145,6 +147,13 @@ def form_component(current_bot_id=None):
             "Breakeven PNL (%)",
             type="number", value=breakeven, min=0, step=0.01, inline=True,
             help_text="Minimum acceptable target; also the grid hysteresis",
+        ),
+        input_field(
+            {"type": FIELD_PREFIX, "field": "beta_tf"},
+            "Impact of slope over time in TFs",
+            type="number", value=beta_tf, min=0, max=10, step=0.1,
+            inline=True,
+            help_text="Multiplier for the channel slope in side targets (β_tf)",
         ),
         input_field(
             {"type": FIELD_PREFIX, "field": "edge_dead_zone"},
@@ -231,6 +240,8 @@ def prepare_config_for_save(raw_config: dict) -> dict:
         500)
     config['breakeven_pnl'] = max(
         _to_float(config.get('breakeven_pnl'), const.DEFAULT_BREAKEVEN), 0.0)
+    config['beta_tf'] = min(max(
+        _to_float(config.get('beta_tf'), const.DEFAULT_BETA_TF), 0.0), 10.0)
     config['edge_dead_zone'] = min(max(
         _to_float(config.get('edge_dead_zone'),
                   const.DEFAULT_EDGE_DEAD_ZONE), 0.0), 0.4)
@@ -350,7 +361,18 @@ def _render_panel(bot_id: int, config: dict):
     active_list = [c for c in current if c.get('state') == const.STATE_ACTIVE]
     previous_list = [c for c in current if c.get('state') == const.STATE_PREVIOUS]
     building_list = [c for c in current if c.get('state') == const.STATE_BUILDING]
-    building = building_list[-1] if building_list else None
+    candidate_checks = config.get('_candidate_checks') or {}
+    if not isinstance(candidate_checks, dict):
+        candidate_checks = {}
+    try:
+        candidate_id = int(candidate_checks.get('candidate_id') or 0)
+    except (TypeError, ValueError):
+        candidate_id = 0
+    building = next(
+        (c for c in building_list
+         if str(c.get('id')) == str(candidate_id)),
+        None,
+    ) if candidate_id else None
     gen_line = (f"{generation} | "
                 f"active {len(active_list)}, "
                 f"previous {len(previous_list)}, "
@@ -425,8 +447,6 @@ def _render_panel(bot_id: int, config: dict):
     active_valid = bool(a.get('valid')) if a else None
     active_title = (f"ACTIVE CHANNEL #{active_id}"
                     if active else "ACTIVE CHANNEL — none")
-    building_title = (f"BUILDING CANDIDATE #{b.get('id')}"
-                      if building else "BUILDING CANDIDATE — none")
 
     rows = [
         # --- Configuration ---
@@ -440,6 +460,8 @@ def _render_panel(bot_id: int, config: dict):
         ("Channel type", config.get('channel_type')
                         or const.DEFAULT_CHANNEL_TYPE),
         ("Breakeven, B", _fmt(config.get('breakeven_pnl'))),
+        ("Impact of slope over time in TFs",
+         _fmt(config.get('beta_tf', const.DEFAULT_BETA_TF))),
         ("Edge dead zone", f"{_fmt(zone_d, 2)} .. {_fmt(1.0 - zone_d, 2)}"),
         ("Long zone", f"{_fmt(zone_d, 2)} .. {_fmt(zone_l, 2)}"),
         ("Short zone", f"{_fmt(zone_s, 2)} .. {_fmt(1.0 - zone_d, 2)}"),
@@ -491,13 +513,12 @@ def _render_panel(bot_id: int, config: dict):
         ("Raw long, R_l (c=1)", _fmt(v.get('raw_target_long'))),
         ("Raw short, R_s (c=1)", _fmt(v.get('raw_target_short'))),
         ("", html.Div(flags) if flags else None),
-
-        # --- Building candidate ---
-        section(building_title, colors.ORANGE),
     ]
 
     if building:
         rows += [
+            section(f"BUILDING CANDIDATE #{building.get('id')}",
+                    colors.ORANGE),
             ("Opened", _time_text(b.get('opened_at_ns'))),
             ("Candidate valid flag (DB)", str(bool(b.get('valid')))),
             ("Reject reason", b.get('invalid_reason') or '—'),
@@ -509,11 +530,11 @@ def _render_panel(bot_id: int, config: dict):
             ("Channel slope, β", _fmt(b.get('channel_slope'), 4)),
             ("Price pos., p", _fmt(bp, 3)),
             ("Centrality, c", _fmt(bc, 3)),
-            ("Targets / overlaps",
-             "— (not calculated until acceptance)"),
+            ("Up. overlap", _fmt(candidate_checks.get('upper_overlap'))),
+            ("Low. overlap", _fmt(candidate_checks.get('lower_overlap'))),
+            ("Raw long", _fmt(candidate_checks.get('raw_target_long'))),
+            ("Raw short", _fmt(candidate_checks.get('raw_target_short'))),
         ]
-    else:
-        rows.append(("Candidate", "—"))
 
     return graphics.info_panel(rows)
 
