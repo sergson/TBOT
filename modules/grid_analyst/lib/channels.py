@@ -1592,6 +1592,17 @@ def _building_shape(inp: RecalcInput, old: Channel, building: Channel,
     return None
 
 
+def _build_width_cap(inp: RecalcInput, old: Channel, building: Channel,
+                     closed: list[Candle], p_ref: float,
+                     tf_ns: int) -> float:
+    """Width cap for building expansion from current stats."""
+    stats = _overlaps(inp, building, closed, p_ref, tf_ns)
+    stats_sum = stats.upper + stats.lower
+    if stats_sum > 0.0:
+        return const.MAX_BUILD_WIDTH_RAW_FACTOR * stats_sum
+    return const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS)
+
+
 def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
                      closed: list[Candle], p_ref: float,
                      tf_ns: int) -> Channel:
@@ -1640,9 +1651,8 @@ def _expand_building(inp: RecalcInput, old: Channel, building: Channel,
         else:
             width = max(width, line - low_p)
 
-    cap = (float(building.width_limit)
-           if building.width_limit > 0
-           else const.MAX_BUILD_WIDTH_FACTOR * max(float(old.width), EPS))
+    cap = _build_width_cap(
+        inp, old, building, closed, p_ref, tf_ns)
     width = min(ceil_width(max(width, EPS)), ceil_width(cap))
     if width <= building.width + EPS:
         return building

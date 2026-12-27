@@ -24,9 +24,10 @@ DEFAULT_STALE_CANDLES = 6
 # NEW: reason for the limited breakout confirmation window
 REASON_BREAKOUT_TIMEOUT = 'breakout_confirmation_timeout'
 
-# Build channel expansion limits: 3 x predecessor width and
-# 3 x (t(c1) - t(c0)) as the width-growth window.
+# Build channel expansion limits: 5 x (raw R_l + raw R_s) for expansion,
+# 3 x predecessor width as fallback, 3 x (t(c1) - t(c0)) time window.
 MAX_BUILD_WIDTH_FACTOR = 3
+MAX_BUILD_WIDTH_RAW_FACTOR = 5
 BUILD_WIDTH_TIME_FACTOR = 3
 
 # Breakout construction offsets.
