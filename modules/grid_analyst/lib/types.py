@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """Calculation layer contracts: candle, channel, input and recalculation result.
 
@@ -98,6 +98,7 @@ class RecalcInput:
     edge_dead_zone: float = const.DEFAULT_EDGE_DEAD_ZONE
     long_zone_upper: float = const.DEFAULT_LONG_ZONE_UPPER
     short_zone_lower: float = const.DEFAULT_SHORT_ZONE_LOWER
+    beta_tf: float = const.DEFAULT_BETA_TF
 
 
 @dataclass(frozen=True)

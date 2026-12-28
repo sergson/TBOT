@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """grid_analyst bot: lifecycle, storage, inter-bot contracts.
 
@@ -240,7 +240,7 @@ class GridAnalystBot(BaseBot):
 
     _CONFIG_KEYS = (
         'collector_bot_id', 'leverage', 'averaging_strategy',
-        'max_averaging_count', 'breakeven_pnl', 'breakout_share',
+        'max_averaging_count', 'breakeven_pnl', 'beta_tf', 'breakout_share',
         'min_series_length', 'center_shift_limit',
         'stale_candles', 'channel_type',
         'poll_interval_sec', 'history_limit', 'history_trim_share',
@@ -453,8 +453,12 @@ class GridAnalystBot(BaseBot):
             fetch = int(self.config.get('fetch_interval_seconds') or 0)
         except (TypeError, ValueError):
             fetch = 0
-        if fetch > 0:
+        if fetch >= 10:
+            return max(1, fetch // 10)
+        elif fetch >= 2:
             return max(1, fetch // 2)
+        elif fetch > 0:
+            return max(1, fetch)
         return self._poll_interval()
 
     # ------------------------------------------------------------------
@@ -645,7 +649,12 @@ class GridAnalystBot(BaseBot):
             self.store.mark_stale(True)
             return
 
-        candles = to_candles(rows)
+        # Collector returns candles newest-first (DESC); the analyst
+        # internal code expects ascending order for live/closed/window logic.
+        candles = sorted(
+            to_candles(rows),
+            key=lambda candle: candle.open_ns,
+        )
         now_ns = self.get_time_ns()
         tf_ns = tf_seconds * 1_000_000_000
         if not candles:
@@ -691,6 +700,7 @@ class GridAnalystBot(BaseBot):
                     strategy=params['strategy'],
                     max_count=params['max_count'],
                     breakeven_pnl=params['breakeven_pnl'],
+                    beta_tf=params['beta_tf'],
                     edge_dead_zone=params['edge_dead_zone'],
                     long_zone_upper=params['long_zone_upper'],
                     short_zone_lower=params['short_zone_lower'],
@@ -739,6 +749,7 @@ class GridAnalystBot(BaseBot):
                 strategy=params['strategy'],
                 max_count=params['max_count'],
                 breakeven_pnl=params['breakeven_pnl'],
+                beta_tf=params['beta_tf'],
                 edge_dead_zone=params['edge_dead_zone'],
                 long_zone_upper=params['long_zone_upper'],
                 short_zone_lower=params['short_zone_lower'],
@@ -895,6 +906,7 @@ class GridAnalystBot(BaseBot):
             strategy=params['strategy'],
             max_count=params['max_count'],
             breakeven_pnl=params['breakeven_pnl'],
+            beta_tf=params['beta_tf'],
             edge_dead_zone=params['edge_dead_zone'],
             long_zone_upper=params['long_zone_upper'],
             short_zone_lower=params['short_zone_lower'],
@@ -977,6 +989,8 @@ class GridAnalystBot(BaseBot):
             'long_zone_upper', const.DEFAULT_LONG_ZONE_UPPER)))
         short_zone_lower = max(0.3, min(1.0, _num(
             'short_zone_lower', const.DEFAULT_SHORT_ZONE_LOWER)))
+        beta_tf = max(0.0, min(10.0, _num(
+            'beta_tf', const.DEFAULT_BETA_TF)))
 
         raw_source = self.config.get('side_source_bot_id')
         source_bot_id = None
@@ -999,6 +1013,7 @@ class GridAnalystBot(BaseBot):
             'strategy': strategy,
             'max_count': max_count,
             'breakeven_pnl': breakeven,
+            'beta_tf': beta_tf,
             'breakout_share': _num('breakout_share',
                                    const.DEFAULT_BREAKOUT_SHARE),
             'min_series': int(_num('min_series_length',
@@ -1018,6 +1033,7 @@ class GridAnalystBot(BaseBot):
     def _apply_result(self, result, closed: List[Candle], last_closed_ts: int,
                       now_ns: int, params: dict):
         channel_id: Optional[int] = None
+        candidate_id: Optional[int] = None
         active = self.store.active_channel()
         if result.close_channel_id and result.close_channel_at_ns:
             self.store.close_channel(
@@ -1040,7 +1056,7 @@ class GridAnalystBot(BaseBot):
             # building — visualization only; active is not replaced
             if (result.channel is not None
                     and result.channel.state == const.STATE_BUILDING):
-                self.store.upsert_building_channel(
+                candidate_id = self.store.upsert_building_channel(
                     result.channel, result.reason)
 
             if active is not None:
@@ -1060,6 +1076,8 @@ class GridAnalystBot(BaseBot):
 
         if result.drop_building_id:
             self.store.drop_building_channel(int(result.drop_building_id))
+            if candidate_id and int(result.drop_building_id) == int(candidate_id):
+                candidate_id = None
 
         if result.cancel_breakout and active is not None:
             self.store.clear_breakout(active.id)
@@ -1079,6 +1097,19 @@ class GridAnalystBot(BaseBot):
         self._publish_side_diag(final_params)
         self._save_prices(closed, result.p_ref)
 
+        candidate_checks = None
+        if (candidate_id
+                and result.reason != const.REASON_BREAKOUT_TIMEOUT):
+            diag = result.diagnostics or {}
+            candidate_checks = {
+                'candidate_id': int(candidate_id),
+                'generation': int(result.generation),
+                'upper_overlap': diag.get('upper_overlap'),
+                'lower_overlap': diag.get('lower_overlap'),
+                'raw_target_long': diag.get('raw_target_long'),
+                'raw_target_short': diag.get('raw_target_short'),
+            }
+
         patch = {
             '_norm_reference_price': result.p_ref or None,
             '_normalization_generation': int(result.generation),
@@ -1089,6 +1120,7 @@ class GridAnalystBot(BaseBot):
             '_last_breakout_out_ts': int(result.last_out_ts or 0),
             '_breakout_pending_until_ns': int(result.pending_until_ns or 0),
             '_last_channel_id': channel_id,
+            '_candidate_checks': candidate_checks,
         }
         update_bot_config(self.bot_id, patch)
         self.config.update(patch)

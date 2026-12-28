@@ -1,4 +1,4 @@
-# Collector Bot v 0.6.0 — Technical Manual
+# Collector Bot v 0.6.0.1 — Technical Manual
 
 > ## ⚠️ DEMONSTRATION / EDUCATIONAL VERSION
 >
@@ -244,7 +244,9 @@ def get_capabilities(self):
     }
 ```
 
-**`_get_ohlcv_data(limit=500)`** — returns the latest `limit` candles in **DESC order** (newest first). Each row is extended with scale-marker fields:
+**`_get_ohlcv_data(limit=500)`** — returns the latest `limit` candles in **DESC order** (newest first): `candles[0]` is the newest/current candle and the last element is the oldest within the returned window. The current forming candle is included and refreshed in place on later writes. Consumers that require chronological order must sort locally by `timestamp`; they must not assume ASC. The Grid bot intentionally uses `candles[0]` as newest, so collector must not be switched to ASC without a matching Grid change.
+
+Each row is extended with scale-marker fields:
 
 ```python
 {
