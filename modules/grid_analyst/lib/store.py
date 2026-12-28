@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """grid_analyst storage layer: reading and writing through the ORM (`env`).
 

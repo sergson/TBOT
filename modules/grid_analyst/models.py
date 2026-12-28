@@ -3,7 +3,7 @@
 # Licensed under GNU General Public License v3.0
 # DISCLAIMER: Trading cryptocurrencies involves significant risk.
 # This software is for educational purposes only. Use at your own risk.
-# v 0.6.0
+# v 0.6.0.1
 
 """grid_analyst bot: lifecycle, storage, inter-bot contracts.
 
@@ -453,8 +453,12 @@ class GridAnalystBot(BaseBot):
             fetch = int(self.config.get('fetch_interval_seconds') or 0)
         except (TypeError, ValueError):
             fetch = 0
-        if fetch > 0:
+        if fetch >= 10:
+            return max(1, fetch // 10)
+        elif fetch >= 2:
             return max(1, fetch // 2)
+        elif fetch > 0:
+            return max(1, fetch)
         return self._poll_interval()
 
     # ------------------------------------------------------------------
@@ -645,7 +649,12 @@ class GridAnalystBot(BaseBot):
             self.store.mark_stale(True)
             return
 
-        candles = to_candles(rows)
+        # Collector returns candles newest-first (DESC); the analyst
+        # internal code expects ascending order for live/closed/window logic.
+        candles = sorted(
+            to_candles(rows),
+            key=lambda candle: candle.open_ns,
+        )
         now_ns = self.get_time_ns()
         tf_ns = tf_seconds * 1_000_000_000
         if not candles:

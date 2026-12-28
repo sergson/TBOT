@@ -1,4 +1,4 @@
-# grid_analyst v 0.6.0
+# grid_analyst v 0.6.0.1
 
 `grid_analyst` builds a chain of trading channels in normalized PNL space and
 publishes final per-side parameter sets through the `grid_parameters`

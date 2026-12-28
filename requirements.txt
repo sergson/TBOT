@@ -1,3 +1,4 @@
+#T.B.O.T v 0.6.0.1
 # Python >= 3.10
 dash>=2.9.0
 plotly>=5.0.0
